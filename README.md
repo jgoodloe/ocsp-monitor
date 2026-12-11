@@ -100,6 +100,19 @@ several certs from the same CA).
 | `MAX_RESPONDERS` | `100` | Maximum responders (0 = unlimited). |
 | `RATE_LIMIT_MUTATE` | `60` | Per-IP create/update/delete/settings requests per minute (0 = off). |
 | `RATE_LIMIT_CHECK` | `20` | Per-IP on-demand check requests per minute (0 = off). |
+| `OCSPMON_CERT_EXPIRY_WARN_DAYS` | `0` | Seeds the global default lead time (days) for the **Subject-cert expiry** test. `0` keeps that test lenient (always passes) until a lead time is set in Settings or per responder. |
+| `OCSPMON_ALERT_FAILURE_THRESHOLD` | `3` | Consecutive failing checks before a "down" notification fires (flap suppression). Minimum `1`. |
+| `OCSPMON_WEBHOOK_URL` | *(empty)* | Generic webhook endpoint; a JSON transition payload is POSTed here. Egress-checked and masked in logs (may carry a token). Empty = off. |
+| `OCSPMON_SMTP_HOST` | *(empty)* | SMTP server for email notifications. Email sink is off unless host, `_FROM` and `_TO` are all set. |
+| `OCSPMON_SMTP_PORT` | `587` | SMTP server port. |
+| `OCSPMON_SMTP_FROM` | *(empty)* | Envelope/From address for notification emails. |
+| `OCSPMON_SMTP_TO` | *(empty)* | Comma-separated recipient addresses. |
+| `OCSPMON_SMTP_USERNAME` | *(empty)* | Optional SMTP auth username. |
+| `OCSPMON_SMTP_PASSWORD` | *(empty)* | Optional SMTP auth password. Read from env only; never logged or returned by the API. |
+| `OCSPMON_SMTP_USE_TLS` | `true` | Use STARTTLS on the connection. |
+| `OCSPMON_SMTP_USE_SSL` | `false` | Use implicit TLS (SMTPS). Mutually exclusive with STARTTLS. |
+| `OCSPMON_SMTP_TIMEOUT` | `10` | Per-connection SMTP timeout (seconds). |
+| `OCSPMON_METRICS_TOKEN` | *(empty)* | Bearer token required to scrape `/metrics`. When unset, `/metrics` is reachable only in open mode; when set, a matching `Authorization: Bearer <token>` is always required (see [Metrics](#metrics)). |
 
 Authentication adds its own `OCSPMON_*` variables (session secret, local admin,
 OIDC/SSO). They are documented in **[docs/AUTH.md](docs/AUTH.md)** and
@@ -112,6 +125,13 @@ local username/password fallback (argon2id). It is **fail-closed** — it refuse
 to start unless auth is configured, or you explicitly opt into open mode with
 `OCSPMON_ALLOW_OPEN_MODE=true`. There are no roles: any authenticated user has
 full access (you can optionally restrict SSO sign-in to specific IdP groups).
+
+For **non-interactive** access (cron/CI scripts), the API also accepts scoped,
+hashed **API tokens** via `Authorization: Bearer <token>` as an alternative to a
+session: a `read` token covers GET endpoints and reports, a `readwrite` token
+covers everything. Seed them with `OCSPMON_API_TOKEN` / `OCSPMON_API_TOKEN_READONLY`
+or mint and revoke them at runtime from the admin-only `/api/auth/tokens`
+endpoints. See **[docs/AUTH.md](docs/AUTH.md)**.
 
 See **[docs/AUTH.md](docs/AUTH.md)** for the full guide — the authentik setup
 checklist, the exact redirect URI, every `OCSPMON_*` variable, and first-admin
@@ -155,6 +175,50 @@ fetches the app makes.
 - **Direct exposure.** `docker-compose.yml` binds to `127.0.0.1`. If you expose
   the container directly, set `TRUSTED_PROXY_HOPS=0` so clients can't spoof
   `X-Forwarded-*` headers.
+
+## Notifications
+
+Besides the passive Uptime Kuma push, the monitor can send **email** and/or
+**generic webhook** notifications. They are configured purely via `OCSPMON_*`
+environment variables (see the table above) and are a **safe no-op until
+configured** — leave them unset and nothing fires.
+
+Key behaviours:
+
+- **Transitions, not every check.** Alerts fire when a responder's health
+  _changes_ — into a sustained failure, or back to healthy — computed from the
+  status it had before each check vs after. A steady state is silent.
+- **Flap suppression.** A "down" alert is raised only after
+  `OCSPMON_ALERT_FAILURE_THRESHOLD` (default `3`) *consecutive* failing checks,
+  and recovery is announced **exactly once**. A short blip shorter than the
+  threshold that then recovers produces no noise at all. (A failing check is any
+  status that isn't `Valid`: `Revoked`, `Unknown`, or `Error`.)
+- **Webhook.** When `OCSPMON_WEBHOOK_URL` is set, a JSON body is `POST`ed on each
+  transition:
+
+  ```json
+  {
+    "responder": "my-responder",
+    "event": "down",
+    "status": "Error",
+    "previous_status": "Valid",
+    "message": "responder unreachable",
+    "timestamp": "2026-12-11T10:00:00Z"
+  }
+  ```
+
+  `event` is `"down"` or `"recovery"`. The webhook URL is treated as
+  secret-bearing: it goes through the same SSRF egress policy as the Kuma push
+  URL (scheme check, private/loopback/metadata block, DNS-rebinding pin, no
+  redirects) and is only ever logged **masked**.
+- **Email (SMTP).** When `OCSPMON_SMTP_HOST`, `OCSPMON_SMTP_FROM` and
+  `OCSPMON_SMTP_TO` are all set, a plain-text email is sent per transition using
+  the Python standard library (`smtplib` — no extra dependency). STARTTLS is on
+  by default (`OCSPMON_SMTP_USE_TLS`); set `OCSPMON_SMTP_USE_SSL=true` for
+  implicit TLS. Credentials come from the environment only and are never logged.
+
+Each sink is isolated: a misconfigured or unreachable webhook/SMTP server is
+logged and swallowed — it never breaks a check or blocks the other sink.
 
 ## Reverse proxy
 
@@ -304,13 +368,14 @@ actually verifying anything).
 | **nextUpdate freshness** | `nextUpdate` is present and not already in the past (stale responder). |
 | **Nonce echo** | A random nonce is sent with the request and the response must echo it back (RFC 8954) — detects replayed/cached responses. Off by default, since many responders don't support nonces. |
 | **Response-time threshold** | The responder's round-trip time is under a configurable limit (ms). Off by default. |
+| **Subject-cert expiry** | The monitored certificate's own `notAfter` is not within a configurable lead time (and not already past) — warns that the certificate itself is nearing expiry, independent of OCSP-response freshness. Off by default. |
 
 Selection works at two levels:
 
 - **Global default** (Settings → *Default verification tests*) applies to every
   responder that doesn't override it. Stored in the `default_tests` setting. The
-  default set is everything *except* **Nonce echo** and **Response-time
-  threshold**, which are opt-in.
+  default set is everything *except* **Nonce echo**, **Response-time
+  threshold**, and **Subject-cert expiry**, which are opt-in.
 - **Per responder** (Add/Edit → *Verification tests*) either inherits the global
   default or pins its own set. Untick **Use the global default set** to choose.
 
@@ -318,6 +383,16 @@ The **Response-time threshold** test reads its limit from the responder's own
 *Response-time threshold (ms)* field, falling back to the global
 *Default response-time threshold* in Settings (`default_response_time_ms`,
 2000 ms out of the box).
+
+The **Subject-cert expiry** test reads its lead time (in days) from the
+responder's own *Certificate expiry lead time (days)* field, falling back to the
+global *Default certificate expiry lead time* in Settings
+(`default_cert_expiry_warn_days`), which is seeded from the
+`OCSPMON_CERT_EXPIRY_WARN_DAYS` environment variable. A lead time of **0**
+(the default) disables the test even when it is selected, so turning it on for an
+existing deployment stays lenient until you set a lead time — for example 21
+means a certificate whose `notAfter` is within 21 days (or already past) fails,
+while anything further out passes.
 
 The dashboard shows a coloured pill per test on each responder's row (green =
 pass, red = fail, grey = skipped), and the overall status reflects only the
@@ -347,6 +422,7 @@ All endpoints are under `<prefix>/api`:
 | POST | `/api/responders/{id}/enable` | Enable the monitor (audited). |
 | POST | `/api/responders/{id}/disable` | Disable the monitor (audited). |
 | GET | `/api/responders/{id}/history?limit=N` | Status-change history (with `id` + `comment`). |
+| GET | `/api/responders/{id}/response-times` | Per-check response-time series over a `from`/`to` window. |
 | GET | `/api/responders/{id}/audit` | Enable/disable/create audit log. |
 | PUT | `/api/history/{id}` | Set/clear the `comment` and/or the report `excluded` flag on a status-change row. |
 | GET/POST | `/api/maintenance` | List / create maintenance windows. |
@@ -355,16 +431,26 @@ All endpoints are under `<prefix>/api`:
 | GET | `/api/reports/downtimes` | Flat downtime list across selected monitors. |
 | GET | `/api/tests` | Catalogue of selectable verification tests (`key` + `label`). |
 | GET/PUT | `/api/settings` | Logging settings and the global `default_tests`. |
+| GET | `/api/export` | Export all responders (PEMs included, push token masked), settings and maintenance windows as one JSON document. |
+| POST | `/api/import` | Bulk create/update responders (and optionally settings + maintenance) from an export. Per-row report; supports `dry_run`. |
 
 The report endpoints accept `from`/`to` (ISO 8601), `responder_ids` (CSV; empty
 = all), `down_mode` (`not_valid`|`error_only`), `disabled_mode`
 (`exclude`|`down`|`ignore`), and `exclude_maintenance` (`true`|`false`).
 
+The response-times endpoint records one sample on **every** check (not just on
+status changes) as `{ts, response_ms, status}`, oldest first, and accepts the
+same `from`/`to` window params (defaulting to the last 30 days). The series is
+capped per responder by `OCSPMON_SAMPLE_LIMIT` (default `HISTORY_LIMIT`) and
+pruned on write, so it can't grow unbounded.
+
 Responder objects carry a `tests` field: `null` means "inherit the global
 default set", and an array of test keys (e.g. `["cert_status","signature"]`)
 pins that responder's own selection. A `response_time_ms` field (or `null` to
-inherit the global default) sets the limit for the response-time test. The most
-recent per-test outcomes are returned in `last_checks`. The `uptime_kuma_url`
+inherit the global default) sets the limit for the response-time test. A
+`cert_expiry_warn_days` field (or `null` to inherit the global default) sets the
+lead time in days for the subject-cert expiry test. The most recent per-test
+outcomes are returned in `last_checks`. The `uptime_kuma_url`
 field is **masked** in every GET response (both the list and the
 single-responder detail); a boolean `uptime_kuma_url_set` indicates whether one
 is configured. The real value is returned only by `POST
@@ -378,6 +464,71 @@ while other query params are preserved — so it works however it was pasted.
 
 State-changing requests (`POST`/`PUT`/`DELETE`) must include an
 `X-Requested-With` header and a JSON body, and are rate-limited per client IP.
+The `X-Requested-With` header is a CSRF defence for cookie (session) auth only —
+it is not required on requests authenticated with an `Authorization: Bearer` API
+token (browsers never attach that header automatically), so token clients can
+script mutations without it. Rate limits still apply.
+
+### API tokens
+
+Scripts can authenticate without a session using a scoped bearer token:
+
+```bash
+curl -H "Authorization: Bearer $OCSPMON_API_TOKEN" https://host/api/responders
+```
+
+A `read` token may call any `GET` endpoint (including the report endpoints); a
+mutating method (`POST`/`PUT`/`DELETE`) returns `403`. A `readwrite` token has
+full access. Tokens are stored only as argon2id hashes and are never logged.
+Seed them from the environment (`OCSPMON_API_TOKEN` read-write,
+`OCSPMON_API_TOKEN_READONLY` read-only), or manage them at runtime as an admin:
+
+| Method | Path | Purpose |
+|---|---|---|
+| GET | `/api/auth/tokens` | List tokens (metadata only; secrets never returned). |
+| POST | `/api/auth/tokens` | Create a token (`{name, scope}`); the plaintext is returned **once**. |
+| DELETE | `/api/auth/tokens/{id}` | Revoke a token. |
+
+The management endpoints require an **admin session** (a bearer token cannot
+manage tokens). An invalid or revoked token is rejected with `401`.
+
+## Metrics
+
+A Prometheus/OpenMetrics endpoint is exposed at `<prefix>/metrics` (text
+exposition, content type `text/plain; version=0.0.4`) for Grafana and
+Alertmanager. No extra dependency is pulled in — the format is emitted directly.
+
+| Metric | Type | Labels | Meaning |
+|---|---|---|---|
+| `ocspmon_responder_up` | gauge | `responder`, `alias` | `1` when the last check status is `Valid`, else `0`. |
+| `ocspmon_responder_enabled` | gauge | `responder`, `alias` | `1` when the monitor is enabled, else `0`. |
+| `ocspmon_response_time_ms` | gauge | `responder`, `alias` | Round-trip time of the last OCSP check (ms); omitted until first measured. |
+| `ocspmon_last_check_age_seconds` | gauge | `responder`, `alias` | Seconds since the responder was last checked; omitted until the first run. |
+| `ocspmon_responders_total` | gauge | — | Number of configured responders. |
+| `ocspmon_responders_enabled` | gauge | — | Number of enabled responders. |
+
+Labels are kept to the responder `id` and `alias` only (no high-cardinality
+labels). Alert on, for example, `ocspmon_responder_up == 0` or a large
+`ocspmon_last_check_age_seconds` (the scheduler is stalled or a check is stuck).
+
+**Access is fail-closed.** Set `OCSPMON_METRICS_TOKEN` to a random secret and
+have the scraper send it as `Authorization: Bearer <token>`; the comparison is
+constant-time. When the token is set it is **always** required (even in open
+mode). When it is **not** set, `/metrics` is reachable only if the app is
+running in open mode (`OCSPMON_ALLOW_OPEN_MODE=true`); with user authentication
+enforced and no token configured, `/metrics` is denied. This gate is dedicated
+to metrics and independent of the user-auth / session layer.
+
+```yaml
+# prometheus.yml
+scrape_configs:
+  - job_name: ocsp-monitor
+    metrics_path: /metrics        # add your URL_PREFIX if you set one
+    authorization:
+      credentials: "<OCSPMON_METRICS_TOKEN>"
+    static_configs:
+      - targets: ["ocsp-monitor:8080"]
+```
 
 ## Data & backup
 
@@ -387,6 +538,39 @@ with:
 ```bash
 docker compose exec ocsp-monitor sh -c "cat /data/ocsp_monitor.db" > backup.db
 ```
+
+### Config export / import
+
+For a portable, human-readable backup of just the configuration (responders,
+settings and maintenance windows — not history), use `GET /api/export`, which
+returns a single JSON document, and `POST /api/import`, which applies one.
+
+- **Secret masking.** The Uptime Kuma push URL carries a secret token and is
+  **masked** in the export exactly as it is in every other GET (`https://host/…/••••`),
+  so the raw token never leaves the box. On import a masked value is ignored:
+  an in-place re-import keeps the stored token, while an import into a fresh
+  database leaves the push URL empty for you to re-enter. PEMs are included in
+  full.
+- **Matching (idempotent-ish).** Each responder row updates an existing
+  responder matched by explicit `id`, else by `cert_alias` (first match);
+  otherwise it is created. Re-importing an export is therefore safe to repeat.
+  `MAX_RESPONDERS` is enforced against the rows that would be created.
+- **Validation & safety.** Every responder row is validated independently (the
+  same validation the create endpoint uses). Invalid rows are reported as
+  failures and never written, so one bad row cannot abort the good rows, and all
+  valid writes are committed atomically at the very end (an unexpected error
+  rolls the whole import back). The response is a per-row report with
+  `counts` (`create`/`update`/`skip`/`fail`) and a `reason` for each row.
+- **Dry run.** Send `{"dry_run": true, ...}` to validate and get the full plan
+  back without writing anything.
+- **Scope toggles.** `settings` and `maintenance` are applied when present; set
+  `apply_settings: false` or `apply_maintenance: false` to skip either. Only
+  known settings keys are honoured. Identical maintenance windows are
+  de-duplicated on re-import. Maintenance windows reference their responder by
+  `cert_alias` so they re-attach correctly after an import into a fresh database.
+
+Like every mutation, `POST /api/import` requires authentication, the
+`X-Requested-With` header and a JSON body.
 
 ## Migrating from the old version
 

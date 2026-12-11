@@ -21,12 +21,15 @@ import sys
 import json
 import base64
 import socket
+import ssl
+import smtplib
 import ipaddress
 import sqlite3
 import threading
 import time
 import logging
 from contextlib import closing
+from email.message import EmailMessage
 import re
 from datetime import datetime, timezone, timedelta
 from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode
@@ -66,6 +69,9 @@ SCHEDULER_INTERVAL = int(os.environ.get("SCHEDULER_INTERVAL", "30"))
 OCSP_TIMEOUT = int(os.environ.get("OCSP_TIMEOUT", "30"))
 # Number of history rows retained per responder.
 HISTORY_LIMIT = int(os.environ.get("HISTORY_LIMIT", "200"))
+# Number of per-check response-time samples retained per responder. Pruned on
+# write so the time series can't grow without bound. 0 = unlimited.
+SAMPLE_LIMIT = int(os.environ.get("OCSPMON_SAMPLE_LIMIT", str(HISTORY_LIMIT)))
 LOG_LEVEL = os.environ.get("LOG_LEVEL", "INFO").upper()
 
 
@@ -132,6 +138,7 @@ EVAL_TESTS = [
     ("next_update",   "nextUpdate freshness (present, not in the past)"),
     ("nonce",         "Nonce echo (response echoes the request nonce)"),
     ("response_time", "Response-time threshold (round-trip under the limit)"),
+    ("cert_expiry",   "Subject-cert expiry (notAfter not within the lead time)"),
 ]
 # Foundational tests are prerequisites in a chain (each enables the next); when
 # one fails the check cannot continue and dependent tests are skipped. Whether
@@ -150,14 +157,24 @@ def test_group(key):
 
 
 # Default set for new installs: every foundational step, plus the evaluation
-# tests except the two that can surprise people — `nonce` (many responders
-# don't support it) and `response_time` (depends on a threshold). Both opt-in.
+# tests except the three that can surprise people — `nonce` (many responders
+# don't support it), `response_time` (depends on a threshold), and `cert_expiry`
+# (depends on a lead time, and can fail an otherwise-healthy responder). All opt-in.
 DEFAULT_TESTS = FOUNDATIONAL_KEYS + [
     "cert_status", "cert_id_match", "signature",
     "signing_cert_validity", "this_update", "next_update",
 ]
 # Fallback response-time threshold (ms) when neither responder nor global set.
 DEFAULT_RESPONSE_TIME_MS = 2000
+# Fallback lead time (days) before the monitored certificate's notAfter at which
+# the subject-expiry test starts failing, when neither responder nor global sets
+# one. 0 disables it (the test then always passes), so enabling the test on an
+# existing deployment stays lenient until an operator sets a lead time.
+try:
+    DEFAULT_CERT_EXPIRY_WARN_DAYS = max(
+        0, int(os.environ.get("OCSPMON_CERT_EXPIRY_WARN_DAYS", "0")))
+except (TypeError, ValueError):
+    DEFAULT_CERT_EXPIRY_WARN_DAYS = 0
 
 
 def parse_tests(value):
@@ -199,6 +216,7 @@ CREATE TABLE IF NOT EXISTS responders (
     uptime_kuma_url TEXT NOT NULL DEFAULT '',
     tests           TEXT,
     response_time_ms INTEGER,
+    cert_expiry_warn_days INTEGER,
     last_checks     TEXT,
     last_run        TEXT,
     next_run        TEXT,
@@ -207,6 +225,11 @@ CREATE TABLE IF NOT EXISTS responders (
     response_ms     INTEGER,
     this_update     TEXT,
     next_update     TEXT,
+    -- Notification flap-suppression state: consecutive failing checks seen so
+    -- far, and whether a "down" alert is currently outstanding (so recovery is
+    -- announced exactly once). See compute_alert_transition().
+    alert_failures  INTEGER NOT NULL DEFAULT 0,
+    alert_active    INTEGER NOT NULL DEFAULT 0,
     created_at      TEXT NOT NULL,
     updated_at      TEXT NOT NULL
 );
@@ -225,6 +248,20 @@ CREATE TABLE IF NOT EXISTS history (
 );
 CREATE INDEX IF NOT EXISTS idx_history_responder
     ON history(responder_id, timestamp DESC);
+
+-- Per-check response-time time series. Unlike `history` (which records status
+-- CHANGES only), this records one row on EVERY check so latency trends can be
+-- plotted. Capped per responder (SAMPLE_LIMIT), pruned on write.
+CREATE TABLE IF NOT EXISTS samples (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    responder_id INTEGER NOT NULL,
+    ts           TEXT NOT NULL,
+    response_ms  INTEGER,
+    status       TEXT NOT NULL DEFAULT '',
+    FOREIGN KEY (responder_id) REFERENCES responders(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_samples_responder
+    ON samples(responder_id, ts);
 
 -- Audit log of enable/disable (and create) events, used both for the audit
 -- trail and to exclude "disabled" periods from uptime reports.
@@ -268,6 +305,10 @@ DEFAULT_SETTINGS = {
     # Global default response-time threshold (ms) for the response_time test,
     # used by any responder that doesn't set its own.
     "default_response_time_ms": str(DEFAULT_RESPONSE_TIME_MS),
+    # Global default lead time (days) for the cert_expiry test, used by any
+    # responder that doesn't set its own. Seeded from OCSPMON_CERT_EXPIRY_WARN_DAYS
+    # (0 = disabled).
+    "default_cert_expiry_warn_days": str(DEFAULT_CERT_EXPIRY_WARN_DAYS),
 }
 
 
@@ -297,7 +338,10 @@ def init_db():
             r["name"] for r in db.execute("PRAGMA table_info(responders)").fetchall()
         }
         for col, col_type in (("tests", "TEXT"), ("last_checks", "TEXT"),
-                              ("response_time_ms", "INTEGER")):
+                              ("response_time_ms", "INTEGER"),
+                              ("cert_expiry_warn_days", "INTEGER"),
+                              ("alert_failures", "INTEGER NOT NULL DEFAULT 0"),
+                              ("alert_active", "INTEGER NOT NULL DEFAULT 0")):
             if col not in existing_cols:
                 db.execute(f"ALTER TABLE responders ADD COLUMN {col} {col_type}")
         hist_cols = {
@@ -330,6 +374,35 @@ def add_audit(db, responder_id, event, ts=None):
         "INSERT INTO audit_events (responder_id, event, timestamp) VALUES (?, ?, ?)",
         (responder_id, event, ts or now_iso()),
     )
+
+
+def _prune_samples(db, rid, limit):
+    """Cap stored response-time samples per responder, keeping the most recent
+    `limit` rows (by timestamp, id as tiebreaker). limit <= 0 means unlimited."""
+    if limit <= 0:
+        return
+    db.execute(
+        """DELETE FROM samples
+            WHERE responder_id=?
+              AND id NOT IN (
+                  SELECT id FROM samples WHERE responder_id=?
+                  ORDER BY ts DESC, id DESC LIMIT ?
+              )""",
+        (rid, rid, limit),
+    )
+
+
+def record_sample(db, rid, response_ms, status, ts=None, limit=None):
+    """Append one per-check response-time sample and prune to the cap.
+
+    Pruning happens on every write so the series is self-bounding regardless of
+    how long a responder has been monitored. Does not commit (the caller does).
+    """
+    db.execute(
+        "INSERT INTO samples (responder_id, ts, response_ms, status) VALUES (?,?,?,?)",
+        (rid, ts or now_iso(), response_ms, status),
+    )
+    _prune_samples(db, rid, SAMPLE_LIMIT if limit is None else limit)
 
 
 # --------------------------------------------------------------------------- #
@@ -595,7 +668,8 @@ def _cert_validity_window(cert):
 
 
 def _evaluate_tests(enabled, ocsp_resp, this_update, next_update, issuer, cert,
-                    elapsed_ms=None, threshold_ms=0, sent_nonce=None):
+                    elapsed_ms=None, threshold_ms=0, sent_nonce=None,
+                    cert_expiry_warn_days=0):
     """Run the enabled selectable tests against a successful OCSP response.
 
     Returns (checks, cert_status_raw). `checks` is a list of per-test dicts.
@@ -705,6 +779,30 @@ def _evaluate_tests(enabled, ocsp_resp, this_update, next_update, issuer, cert,
             add("response_time", True,
                 f"Response time {elapsed_ms} ms is within the {limit} ms threshold.")
 
+    if "cert_expiry" in enabled:
+        lead = int(cert_expiry_warn_days or 0)
+        _, na = _cert_validity_window(cert)
+        if na is None:
+            add("cert_expiry", False,
+                "Certificate has no notAfter date to evaluate.")
+        elif now > na:
+            add("cert_expiry", False,
+                f"Certificate has expired (notAfter {na.isoformat()}).")
+        elif lead <= 0:
+            add("cert_expiry", True,
+                f"Certificate is valid until {na.isoformat()} "
+                f"(no expiry lead time configured).")
+        else:
+            days_left = (na - now).days
+            if na - now <= timedelta(days=lead):
+                add("cert_expiry", False,
+                    f"Certificate expires in {days_left} day(s) "
+                    f"(notAfter {na.isoformat()}), within the {lead}-day lead time.")
+            else:
+                add("cert_expiry", True,
+                    f"Certificate expires in {days_left} day(s) "
+                    f"(notAfter {na.isoformat()}), beyond the {lead}-day lead time.")
+
     return checks, cert_status
 
 
@@ -740,7 +838,7 @@ def _compose_message(checks, enabled):
 
 
 def run_ocsp_check(cert_pem, issuer_pem, ocsp_uri, enabled_tests=None,
-                   timeout=OCSP_TIMEOUT, threshold_ms=0):
+                   timeout=OCSP_TIMEOUT, threshold_ms=0, cert_expiry_warn_days=0):
     """Build a real OCSP request, POST it, parse the response, and evaluate the
     selected verification tests.
 
@@ -894,6 +992,7 @@ def run_ocsp_check(cert_pem, issuer_pem, ocsp_uri, enabled_tests=None,
     eval_checks, cert_status_raw = _evaluate_tests(
         enabled, ocsp_resp, this_update, next_update, issuer, cert,
         elapsed_ms=elapsed_ms, threshold_ms=threshold_ms, sent_nonce=sent_nonce,
+        cert_expiry_warn_days=cert_expiry_warn_days,
     )
     checks.extend(eval_checks)
 
@@ -934,6 +1033,196 @@ def push_to_uptime_kuma(url, status, message, logging_enabled=True):
 
 
 # --------------------------------------------------------------------------- #
+# Pluggable notification channels (email / generic webhook)
+# --------------------------------------------------------------------------- #
+# These fire on status TRANSITIONS, not on every check, and are flap-suppressed:
+# a "down" alert is raised only after OCSPMON_ALERT_FAILURE_THRESHOLD consecutive
+# failing checks, and recovery is announced exactly once. The whole feature is a
+# safe no-op when unconfigured (fail-closed). Config is read live from the
+# environment so nothing here is cached at import time; secrets (SMTP password,
+# any token in the webhook URL) are never logged in plaintext.
+#
+# Env vars (all OCSPMON_*-prefixed):
+#   OCSPMON_ALERT_FAILURE_THRESHOLD  consecutive failing checks before alerting (default 3)
+#   OCSPMON_WEBHOOK_URL              generic webhook endpoint (POST JSON); egress-checked, masked in logs
+#   OCSPMON_SMTP_HOST/_PORT          SMTP server (port default 587)
+#   OCSPMON_SMTP_FROM/_TO            sender and comma-separated recipients
+#   OCSPMON_SMTP_USERNAME/_PASSWORD  optional SMTP auth (password never logged)
+#   OCSPMON_SMTP_USE_TLS             STARTTLS (default true)
+#   OCSPMON_SMTP_USE_SSL             implicit TLS / SMTPS (default false)
+#   OCSPMON_SMTP_TIMEOUT             per-connection timeout, seconds (default 10)
+def _alert_failure_threshold():
+    """Consecutive failing checks required before a 'down' alert fires."""
+    try:
+        n = int(os.environ.get("OCSPMON_ALERT_FAILURE_THRESHOLD", "3"))
+    except (TypeError, ValueError):
+        n = 3
+    return max(1, n)
+
+
+def compute_alert_transition(prev_failures, alert_active, is_failing, threshold):
+    """Pure flap-suppression / transition state machine.
+
+    Tracks a two-state health model (OK vs ALERTING) layered over per-check
+    results. Given the responder's running count of consecutive failing checks,
+    whether a down-alert is already outstanding, whether THIS check failed, and
+    the alert threshold, returns:
+
+        (new_failures, new_alert_active, event)
+
+    where ``event`` is ``"down"`` when the responder has just crossed into a
+    sustained-failure state (``threshold`` consecutive failing checks, announced
+    once), ``"recovery"`` when it returns to Valid after a down-alert, or
+    ``None`` otherwise. A burst of failures shorter than ``threshold`` that then
+    recovers yields no event at all — that is the flap suppression.
+    """
+    if is_failing:
+        new_failures = prev_failures + 1
+        if not alert_active and new_failures >= threshold:
+            return new_failures, True, "down"
+        return new_failures, alert_active, None
+    # Healthy (Valid) check: reset the counter; announce recovery once if we had
+    # previously alerted.
+    if alert_active:
+        return 0, False, "recovery"
+    return 0, False, None
+
+
+def _smtp_config():
+    """Resolve SMTP sink config from the environment, or None if unconfigured.
+
+    Returns None (no-op) unless host, sender and at least one recipient are all
+    set, so a half-configured sink never half-fires.
+    """
+    host = os.environ.get("OCSPMON_SMTP_HOST", "").strip()
+    sender = os.environ.get("OCSPMON_SMTP_FROM", "").strip()
+    recipients = [
+        a.strip() for a in os.environ.get("OCSPMON_SMTP_TO", "").split(",") if a.strip()
+    ]
+    if not host or not sender or not recipients:
+        return None
+    try:
+        port = int(os.environ.get("OCSPMON_SMTP_PORT", "587"))
+    except (TypeError, ValueError):
+        port = 587
+    try:
+        timeout = int(os.environ.get("OCSPMON_SMTP_TIMEOUT", "10"))
+    except (TypeError, ValueError):
+        timeout = 10
+    return {
+        "host": host,
+        "port": port,
+        "from": sender,
+        "to": recipients,
+        "username": os.environ.get("OCSPMON_SMTP_USERNAME", ""),
+        "password": os.environ.get("OCSPMON_SMTP_PASSWORD", ""),
+        "use_tls": _env_bool("OCSPMON_SMTP_USE_TLS", True),
+        "use_ssl": _env_bool("OCSPMON_SMTP_USE_SSL", False),
+        "timeout": max(1, timeout),
+    }
+
+
+def _build_notification(alias, event, previous_status, status, message, timestamp):
+    """Common payload/body builder shared by the sinks."""
+    payload = {
+        "responder": alias,
+        "event": event,                     # "down" | "recovery"
+        "status": status,                   # OCSP status after this check
+        "previous_status": previous_status,  # status before this check
+        "message": message,
+        "timestamp": timestamp,
+    }
+    headline = "recovered" if event == "recovery" else "DOWN"
+    subject = f"[OCSP Monitor] {alias} {headline}"
+    body = (
+        f"Responder: {alias}\n"
+        f"Event: {event}\n"
+        f"Status: {previous_status} -> {status}\n"
+        f"Message: {message}\n"
+        f"Time: {timestamp}\n"
+    )
+    return payload, subject, body
+
+
+def _send_email(cfg, subject, body):
+    """Send one notification email via stdlib smtplib (no new dependency)."""
+    msg = EmailMessage()
+    msg["From"] = cfg["from"]
+    msg["To"] = ", ".join(cfg["to"])
+    msg["Subject"] = subject
+    msg.set_content(body)
+    if cfg["use_ssl"]:
+        context = ssl.create_default_context()
+        smtp = smtplib.SMTP_SSL(cfg["host"], cfg["port"],
+                                timeout=cfg["timeout"], context=context)
+    else:
+        smtp = smtplib.SMTP(cfg["host"], cfg["port"], timeout=cfg["timeout"])
+    with smtp:
+        if cfg["use_tls"] and not cfg["use_ssl"]:
+            smtp.starttls(context=ssl.create_default_context())
+        if cfg["username"] and cfg["password"]:
+            smtp.login(cfg["username"], cfg["password"])
+        smtp.send_message(msg)
+
+
+def _notify_via_webhook(payload):
+    """POST the JSON payload to the configured generic webhook, if any.
+
+    The webhook URL may carry a secret token, so it is subject to the same
+    egress policy as the Kuma push URL and is only ever logged masked.
+    """
+    url = os.environ.get("OCSPMON_WEBHOOK_URL", "").strip()
+    if not url:
+        return
+    try:
+        pin_host, pin_ip = validate_outbound_url(url)
+    except UnsafeURLError as e:
+        log.warning("[Notify] webhook URL blocked by egress policy: %s", e)
+        return
+    try:
+        log.info("[Notify] webhook %s for '%s' (%s -> %s) to %s",
+                 payload["event"], payload["responder"],
+                 payload["previous_status"], payload["status"],
+                 _mask_secret_url(url))
+        _pinned_request(
+            "POST", url, pin_host, pin_ip,
+            json=payload, timeout=5, allow_redirects=False,
+        )
+    except requests.exceptions.RequestException:
+        # Don't log the exception — it can echo the full (token-bearing) URL.
+        log.warning("[Notify] webhook post failed (network error).")
+
+
+def _notify_via_email(subject, body, event, alias):
+    """Send the email notification, if an SMTP sink is configured."""
+    cfg = _smtp_config()
+    if not cfg:
+        return
+    try:
+        _send_email(cfg, subject, body)
+        log.info("[Notify] email %s for '%s' sent to %d recipient(s)",
+                 event, alias, len(cfg["to"]))
+    except (OSError, smtplib.SMTPException) as e:
+        # Log only the exception type — never the message (which could echo the
+        # SMTP host/credentials or recipient addresses).
+        log.warning("[Notify] email send failed (%s).", type(e).__name__)
+
+
+def dispatch_notifications(alias, event, previous_status, status, message, timestamp):
+    """Fan a status-transition out to every configured notification sink.
+
+    Safe no-op when nothing is configured. Each sink is isolated so one
+    unconfigured or failing sink never affects the others or the check itself.
+    """
+    if not event:
+        return
+    payload, subject, body = _build_notification(
+        alias, event, previous_status, status, message, timestamp)
+    _notify_via_webhook(payload)
+    _notify_via_email(subject, body, event, alias)
+
+
+# --------------------------------------------------------------------------- #
 # Worker: run a single responder's check and persist results
 # --------------------------------------------------------------------------- #
 def resolve_tests(db, row):
@@ -961,6 +1250,23 @@ def resolve_threshold_ms(db, row):
         return DEFAULT_RESPONSE_TIME_MS
 
 
+def resolve_cert_expiry_warn_days(db, row):
+    """The cert-expiry lead time (days) for this responder: its own if set,
+    otherwise the global default. 0 means the test is effectively disabled."""
+    own = (row["cert_expiry_warn_days"]
+           if "cert_expiry_warn_days" in row.keys() else None)
+    if own is not None:
+        try:
+            return max(0, int(own))
+        except (TypeError, ValueError):
+            pass
+    try:
+        return max(0, int(get_setting(db, "default_cert_expiry_warn_days",
+                                      str(DEFAULT_CERT_EXPIRY_WARN_DAYS))))
+    except (TypeError, ValueError):
+        return DEFAULT_CERT_EXPIRY_WARN_DAYS
+
+
 def check_responder(db, row):
     rid = row["id"]
     alias = row["cert_alias"]
@@ -970,30 +1276,43 @@ def check_responder(db, row):
 
     enabled_tests = resolve_tests(db, row)
     threshold_ms = resolve_threshold_ms(db, row)
+    cert_expiry_warn_days = resolve_cert_expiry_warn_days(db, row)
     if debug:
-        log.info("[Worker] checking '%s' (id=%s) uri=%s tests=%s threshold=%sms",
+        log.info("[Worker] checking '%s' (id=%s) uri=%s tests=%s threshold=%sms "
+                 "expiry_lead=%sd",
                  alias, rid, row["ocsp_uri"], ",".join(enabled_tests) or "none",
-                 threshold_ms)
+                 threshold_ms, cert_expiry_warn_days)
 
     result = run_ocsp_check(
         row["cert_pem"], row["issuer_pem"], row["ocsp_uri"], enabled_tests,
-        threshold_ms=threshold_ms,
+        threshold_ms=threshold_ms, cert_expiry_warn_days=cert_expiry_warn_days,
     )
 
     now = datetime.now(timezone.utc)
     next_run = (now + timedelta(minutes=row["frequency_min"])).isoformat()
     prev_status = row["status"]
 
+    # Notification flap-suppression bookkeeping. Compute the transition from the
+    # status the responder had before this check vs after, carrying the running
+    # consecutive-failure count and outstanding-alert flag on the responder row.
+    keys = row.keys()
+    prev_failures = (row["alert_failures"] or 0) if "alert_failures" in keys else 0
+    prev_alert_active = bool(row["alert_active"]) if "alert_active" in keys else False
+    is_failing = result.status != "Valid"
+    new_failures, new_alert_active, alert_event = compute_alert_transition(
+        prev_failures, prev_alert_active, is_failing, _alert_failure_threshold())
+
     db.execute(
         """UPDATE responders
               SET last_run=?, next_run=?, status=?, last_message=?,
                   response_ms=?, this_update=?, next_update=?, last_checks=?,
-                  updated_at=?
+                  alert_failures=?, alert_active=?, updated_at=?
             WHERE id=?""",
         (
             now.isoformat(), next_run, result.status, result.message,
             result.response_ms, result.this_update, result.next_update,
-            json.dumps(result.checks), now.isoformat(), rid,
+            json.dumps(result.checks), new_failures, int(new_alert_active),
+            now.isoformat(), rid,
         ),
     )
 
@@ -1019,12 +1338,23 @@ def check_responder(db, row):
         )
         log.info("[Worker] '%s' status changed %s -> %s", alias, prev_status, result.status)
 
+    # Record the response-time sample for this check (every check, not just on a
+    # status change), pruning the per-responder series to its cap.
+    record_sample(db, rid, result.response_ms, result.status, ts=now.isoformat())
+
     db.commit()
 
     if not log_only_failures or result.status != "Valid":
         log.info("[Worker] '%s' -> %s (%s ms)", alias, result.status, result.response_ms)
 
     push_to_uptime_kuma(row["uptime_kuma_url"], result.status, result.message, kuma_logging)
+
+    # Fire pluggable notification channels only on a flap-suppressed transition
+    # (sustained down / recovery), never on every check. No-op when unconfigured.
+    if alert_event:
+        dispatch_notifications(
+            alias, alert_event, prev_status, result.status,
+            result.message, now.isoformat())
     return result
 
 
@@ -1365,7 +1695,13 @@ def _guard_requests():
     if not request.path.startswith("/api/"):
         return None
 
-    if not request.headers.get("X-Requested-With"):
+    # The X-Requested-With check is a CSRF defence for cookie (session) auth:
+    # a cross-site form post can't set a custom header without a CORS preflight.
+    # It does not apply to `Authorization: Bearer` API tokens, which browsers
+    # never attach automatically — requiring it there would only make the token
+    # API (the whole point of non-interactive access) needlessly awkward.
+    _bearer = request.headers.get("Authorization", "").split(" ", 1)[0].strip().lower() == "bearer"
+    if not _bearer and not request.headers.get("X-Requested-With"):
         return jsonify({"message": "Missing X-Requested-With header."}), 403
 
     if request.method in ("POST", "PUT", "PATCH") and request.get_data():
@@ -1479,6 +1815,9 @@ def responder_to_dict(row, include_pem=True):
         # None means "inherit the global default threshold".
         "response_time_ms": (row["response_time_ms"]
                              if "response_time_ms" in row.keys() else None),
+        # None means "inherit the global default cert-expiry lead time".
+        "cert_expiry_warn_days": (row["cert_expiry_warn_days"]
+                                  if "cert_expiry_warn_days" in row.keys() else None),
         "last_checks": _load_checks(row["last_checks"] if "last_checks" in row.keys() else None),
         "last_run": row["last_run"],
         "next_run": row["next_run"],
@@ -1516,6 +1855,119 @@ def api_status():
     except Exception as e:
         log.error("[Health] database check failed: %s", e)
         return jsonify({"status": "error", "database": "unavailable"}), 500
+
+
+# ---- Prometheus metrics ---- #
+# OpenMetrics / Prometheus text exposition, hand-rolled (no prometheus_client
+# dependency). Access control lives in the auth gate (see auth._require_auth /
+# auth.metrics_access_allowed): fail-closed behind an optional dedicated bearer
+# token OCSPMON_METRICS_TOKEN, public only in open mode when no token is set.
+_METRICS_CONTENT_TYPE = "text/plain; version=0.0.4; charset=utf-8"
+
+
+def _metric_label_escape(value):
+    """Escape a label value per the Prometheus/OpenMetrics text format:
+    backslash, double-quote and newline. Keeps alias values (operator-supplied)
+    from breaking the exposition. Labels are id/alias only — no high cardinality."""
+    return (
+        str(value)
+        .replace("\\", "\\\\")
+        .replace("\n", "\\n")
+        .replace('"', '\\"')
+    )
+
+
+def _fmt_number(value):
+    """Render a number for exposition: ints bare, floats trimmed, as Prometheus
+    expects a plain decimal sample value."""
+    if isinstance(value, bool):
+        return "1" if value else "0"
+    if isinstance(value, int):
+        return str(value)
+    f = float(value)
+    if f.is_integer():
+        return str(int(f))
+    return repr(f)
+
+
+def render_metrics(rows, now):
+    """Build the OpenMetrics text body from responder rows and a reference time.
+
+    Pure (no DB / clock access) so it is directly unit-testable. `rows` are
+    sqlite Rows (or any mapping) from the responders table; `now` is an aware
+    UTC datetime used for the last-check age.
+    """
+    total = len(rows)
+    enabled_count = sum(1 for r in rows if r["enabled"])
+
+    lines = []
+
+    def block(name, mtype, help_text):
+        lines.append(f"# HELP {name} {help_text}")
+        lines.append(f"# TYPE {name} {mtype}")
+
+    block("ocspmon_responders_total", "gauge",
+          "Total number of configured OCSP responders.")
+    lines.append(f"ocspmon_responders_total {_fmt_number(total)}")
+
+    block("ocspmon_responders_enabled", "gauge",
+          "Number of OCSP responders currently enabled.")
+    lines.append(f"ocspmon_responders_enabled {_fmt_number(enabled_count)}")
+
+    def labels(row):
+        return (f'responder="{_metric_label_escape(row["id"])}",'
+                f'alias="{_metric_label_escape(row["cert_alias"])}"')
+
+    block("ocspmon_responder_up", "gauge",
+          "Responder health: 1 when the last check status is Valid, else 0.")
+    for r in rows:
+        up = 1 if r["status"] == "Valid" else 0
+        lines.append(f"ocspmon_responder_up{{{labels(r)}}} {up}")
+
+    block("ocspmon_responder_enabled", "gauge",
+          "Whether the responder monitor is enabled (1) or disabled (0).")
+    for r in rows:
+        lines.append(f"ocspmon_responder_enabled{{{labels(r)}}} "
+                     f"{1 if r['enabled'] else 0}")
+
+    block("ocspmon_response_time_ms", "gauge",
+          "Round-trip time of the responder's last OCSP check, in milliseconds.")
+    for r in rows:
+        rt = r["response_ms"]
+        if rt is None:
+            continue
+        lines.append(f"ocspmon_response_time_ms{{{labels(r)}}} {_fmt_number(rt)}")
+
+    block("ocspmon_last_check_age_seconds", "gauge",
+          "Seconds since the responder was last checked.")
+    for r in rows:
+        ts = _parse_ts(r["last_run"])
+        if ts is None:
+            continue
+        age = (now - ts).total_seconds()
+        if age < 0:
+            age = 0.0
+        lines.append(f"ocspmon_last_check_age_seconds{{{labels(r)}}} "
+                     f"{_fmt_number(round(age, 3))}")
+
+    # OpenMetrics text ends with a trailing newline.
+    return "\n".join(lines) + "\n"
+
+
+@app.route("/metrics")
+def metrics():
+    """Prometheus/OpenMetrics exposition for Grafana / Alertmanager. Access is
+    enforced by the auth gate before this handler runs."""
+    db = get_db()
+    rows = db.execute(
+        "SELECT id, cert_alias, status, response_ms, last_run, enabled "
+        "FROM responders ORDER BY id"
+    ).fetchall()
+    body = render_metrics(rows, datetime.now(timezone.utc))
+    resp = app.make_response(body)
+    resp.headers["Content-Type"] = _METRICS_CONTENT_TYPE
+    resp.headers["Cache-Control"] = "no-store, max-age=0"
+    return resp
 
 
 # ---- Responders CRUD ---- #
@@ -1608,9 +2060,10 @@ def create_responder():
     cur = db.execute(
         """INSERT INTO responders
            (cert_alias, cert_pem, issuer_pem, ocsp_uri, frequency_min,
-            enabled, uptime_kuma_url, tests, response_time_ms, next_run, status,
+            enabled, uptime_kuma_url, tests, response_time_ms,
+            cert_expiry_warn_days, next_run, status,
             last_message, created_at, updated_at)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (
             data["cert_alias"].strip(),
             data["cert_pem"].strip(),
@@ -1621,6 +2074,7 @@ def create_responder():
             normalize_kuma_url(data.get("uptime_kuma_url")),
             _tests_to_db(data.get("tests")),
             _int_or_none(data.get("response_time_ms")),
+            _int_or_none(data.get("cert_expiry_warn_days")),
             now,  # schedule an immediate first run
             "Unknown",
             "Configuration created.",
@@ -1665,6 +2119,9 @@ def update_responder(rid):
         "tests": _tests_to_db(data["tests"]) if "tests" in data else row["tests"],
         "response_time_ms": (_int_or_none(data["response_time_ms"])
                              if "response_time_ms" in data else row["response_time_ms"]),
+        "cert_expiry_warn_days": (
+            _int_or_none(data["cert_expiry_warn_days"])
+            if "cert_expiry_warn_days" in data else row["cert_expiry_warn_days"]),
     }
     # Re-check immediately if cert material changed.
     next_run = row["next_run"]
@@ -1674,13 +2131,13 @@ def update_responder(rid):
     db.execute(
         """UPDATE responders SET cert_alias=?, cert_pem=?, issuer_pem=?, ocsp_uri=?,
                frequency_min=?, enabled=?, uptime_kuma_url=?, tests=?,
-               response_time_ms=?, next_run=?, updated_at=?
+               response_time_ms=?, cert_expiry_warn_days=?, next_run=?, updated_at=?
            WHERE id=?""",
         (
             fields["cert_alias"], fields["cert_pem"], fields["issuer_pem"],
             fields["ocsp_uri"], fields["frequency_min"], fields["enabled"],
             fields["uptime_kuma_url"], fields["tests"], fields["response_time_ms"],
-            next_run, now_iso(), rid,
+            fields["cert_expiry_warn_days"], next_run, now_iso(), rid,
         ),
     )
     # Audit an enable/disable that happened via the edit form.
@@ -1770,6 +2227,39 @@ def responder_history(rid):
     return jsonify([dict(r) for r in rows])
 
 
+@app.route("/api/responders/<int:rid>/response-times", methods=["GET"])
+def responder_response_times(rid):
+    """Return the per-check response-time series over a window.
+
+    Accepts the same `from`/`to` window params as the report endpoints (ISO
+    8601; defaults to the last 30 days ending now). Samples are returned oldest
+    first so they can be plotted directly.
+    """
+    db = get_db()
+    if not db.execute("SELECT 1 FROM responders WHERE id=?", (rid,)).fetchone():
+        return jsonify({"message": "Not found"}), 404
+    win_end = _parse_ts(request.args.get("to")) or datetime.now(timezone.utc)
+    win_start = _parse_ts(request.args.get("from")) or (win_end - timedelta(days=30))
+    if win_end <= win_start:
+        return jsonify({"message": "'to' must be after 'from'."}), 400
+    # Stored timestamps and the parsed bounds are all ISO 8601 in UTC (+00:00),
+    # so a lexical range scan over the indexed `ts` column is correct here.
+    rows = db.execute(
+        "SELECT ts, response_ms, status FROM samples "
+        "WHERE responder_id=? AND ts>=? AND ts<=? ORDER BY ts ASC, id ASC",
+        (rid, win_start.isoformat(), win_end.isoformat()),
+    ).fetchall()
+    return jsonify({
+        "responder_id": rid,
+        "from": win_start.isoformat(),
+        "to": win_end.isoformat(),
+        "samples": [
+            {"ts": r["ts"], "response_ms": r["response_ms"], "status": r["status"]}
+            for r in rows
+        ],
+    })
+
+
 # ---- Downtime comments & exclusion ---- #
 @app.route("/api/history/<int:hid>", methods=["PUT"])
 def update_history_comment(hid):
@@ -1820,25 +2310,37 @@ def list_maintenance():
     return jsonify([dict(r) for r in rows])
 
 
-@app.route("/api/maintenance", methods=["POST"])
-def create_maintenance():
-    data = request.get_json(silent=True) or {}
+def _create_maintenance_window(db, data):
+    """Insert one maintenance window (no commit; caller commits).
+
+    Returns (row, None) on success or (None, error_message) on a validation
+    failure, so both the REST endpoint and the bulk importer can reuse it.
+    """
     s, e = _parse_ts(data.get("start")), _parse_ts(data.get("end"))
     if not s or not e or e <= s:
-        return jsonify({"message": "Valid 'start' and 'end' (end after start) are required."}), 400
-    db = get_db()
+        return None, "Valid 'start' and 'end' (end after start) are required."
     rid = data.get("responder_id")
     rid = int(rid) if (rid not in (None, "") and str(rid).isdigit()) else None
     if rid is not None and not db.execute(
             "SELECT 1 FROM responders WHERE id=?", (rid,)).fetchone():
-        return jsonify({"message": "Unknown responder_id."}), 400
+        return None, "Unknown responder_id."
     cur = db.execute(
         "INSERT INTO maintenance_windows (responder_id, start_ts, end_ts, comment, created_at) "
         "VALUES (?,?,?,?,?)",
         (rid, s.isoformat(), e.isoformat(), (data.get("comment") or "").strip(), now_iso()),
     )
-    db.commit()
     row = db.execute("SELECT * FROM maintenance_windows WHERE id=?", (cur.lastrowid,)).fetchone()
+    return row, None
+
+
+@app.route("/api/maintenance", methods=["POST"])
+def create_maintenance():
+    data = request.get_json(silent=True) or {}
+    db = get_db()
+    row, err = _create_maintenance_window(db, data)
+    if err:
+        return jsonify({"message": err}), 400
+    db.commit()
     return jsonify(dict(row)), 201
 
 
@@ -1929,11 +2431,13 @@ def get_settings():
     return jsonify(out)
 
 
-@app.route("/api/settings", methods=["PUT"])
-def put_settings():
-    data = request.get_json(silent=True) or {}
-    db = get_db()
-    # Only known settings keys may be written (no arbitrary key injection).
+def _apply_settings(db, data):
+    """Write known settings keys from `data` (no commit; caller commits).
+
+    Only keys in DEFAULT_SETTINGS are honoured (no arbitrary key injection);
+    unknown keys are ignored. Returns the list of keys actually written.
+    """
+    written = []
     for k, v in data.items():
         if k not in DEFAULT_SETTINGS:
             continue
@@ -1941,6 +2445,9 @@ def put_settings():
             sv = ",".join(parse_tests(v) or [])
         elif k == "default_response_time_ms":
             sv = str(_int_or_none(v) or DEFAULT_RESPONSE_TIME_MS)
+        elif k == "default_cert_expiry_warn_days":
+            parsed = _int_or_none(v)
+            sv = str(max(0, parsed) if parsed is not None else DEFAULT_CERT_EXPIRY_WARN_DAYS)
         elif v is True:
             sv = "true"
         elif v is False:
@@ -1952,8 +2459,328 @@ def put_settings():
             "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
             (k, sv),
         )
+        written.append(k)
+    return written
+
+
+@app.route("/api/settings", methods=["PUT"])
+def put_settings():
+    data = request.get_json(silent=True) or {}
+    db = get_db()
+    _apply_settings(db, data)
     db.commit()
     return get_settings()
+
+
+# ---- Bulk import / export (config backup) ---- #
+# Bump when the on-disk export shape changes incompatibly. Import tolerates any
+# schema it recognises (currently only this one); unknown future schemas are
+# rejected so a newer dump isn't silently half-applied to an older app.
+EXPORT_SCHEMA = 1
+
+
+def _is_masked_kuma(value):
+    """True if `value` is a masked push-URL placeholder rather than a real URL.
+
+    Exports mask the token-bearing Uptime Kuma push URL (see `_mask_secret_url`),
+    so an import must not treat that placeholder as a real URL and overwrite the
+    stored secret with it.
+    """
+    return bool(value) and "•" in value
+
+
+def _export_payload(db):
+    """Assemble the full config export: responders (with PEMs), settings, windows.
+
+    The Uptime Kuma push URL carries a secret token and is ALWAYS masked here
+    (via `responder_to_dict`, the same masking every GET uses), so the raw token
+    never leaves the box in an export. Everything else round-trips through
+    `/api/import`; the push URL must be re-entered after import (or left as-is on
+    an in-place re-import, which preserves the stored value).
+    """
+    responders = [
+        responder_to_dict(r, include_pem=True)
+        for r in db.execute("SELECT * FROM responders ORDER BY cert_alias").fetchall()
+    ]
+    alias_by_id = {
+        r["id"]: r["cert_alias"]
+        for r in db.execute("SELECT id, cert_alias FROM responders").fetchall()
+    }
+    # Maintenance windows reference responders by id, which is DB-local; export
+    # the owning responder's cert_alias instead so windows can be re-attached
+    # after an import into a fresh database (NULL alias = applies to all).
+    maintenance = [
+        {
+            "responder_cert_alias": alias_by_id.get(r["responder_id"]),
+            "start": r["start_ts"],
+            "end": r["end_ts"],
+            "comment": r["comment"],
+        }
+        for r in db.execute(
+            "SELECT responder_id, start_ts, end_ts, comment "
+            "FROM maintenance_windows ORDER BY start_ts"
+        ).fetchall()
+    ]
+    return {
+        "schema": EXPORT_SCHEMA,
+        "app_version": __version__,
+        "exported_at": now_iso(),
+        "responders": responders,
+        "settings": get_settings().get_json(),
+        "maintenance": maintenance,
+    }
+
+
+def _match_existing_responder(db, data):
+    """Find the responder an import row updates: explicit `id`, else `cert_alias`.
+
+    An explicit, existing `id` wins. Otherwise the first responder sharing the
+    row's `cert_alias` is updated (cert_alias is not unique in the schema). No
+    match -> the row is a create.
+    """
+    rid = data.get("id")
+    if rid not in (None, "") and str(rid).isdigit():
+        row = db.execute("SELECT * FROM responders WHERE id=?", (int(rid),)).fetchone()
+        if row:
+            return row
+    alias = (data.get("cert_alias") or "").strip()
+    if alias:
+        return db.execute(
+            "SELECT * FROM responders WHERE cert_alias=? ORDER BY id LIMIT 1", (alias,)
+        ).fetchone()
+    return None
+
+
+def _import_responder_row(db, data, existing):
+    """Create or update one responder from a (pre-validated) import row.
+
+    `existing` is the matched responder Row, or None to create. Returns
+    (action, responder_id) where action is "create" or "update". A masked or
+    omitted `uptime_kuma_url` is NOT written: on create it starts empty, on
+    update the stored secret is preserved.
+    """
+    now = now_iso()
+    raw_kuma = data.get("uptime_kuma_url")
+    kuma_provided = ("uptime_kuma_url" in data and raw_kuma is not None
+                     and not _is_masked_kuma(raw_kuma))
+
+    if existing is None:
+        cur = db.execute(
+            """INSERT INTO responders
+               (cert_alias, cert_pem, issuer_pem, ocsp_uri, frequency_min,
+                enabled, uptime_kuma_url, tests, response_time_ms, next_run, status,
+                last_message, created_at, updated_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                data["cert_alias"].strip(),
+                data["cert_pem"].strip(),
+                data["issuer_pem"].strip(),
+                (data.get("ocsp_uri") or "").strip(),
+                int(data.get("frequency_min", 60)),
+                1 if data.get("enabled", True) else 0,
+                normalize_kuma_url(raw_kuma) if kuma_provided else "",
+                _tests_to_db(data.get("tests")),
+                _int_or_none(data.get("response_time_ms")),
+                now,  # schedule an immediate first run
+                "Unknown",
+                "Imported.",
+                now,
+                now,
+            ),
+        )
+        rid = cur.lastrowid
+        add_audit(db, rid, "created")
+        add_audit(db, rid, "enabled" if data.get("enabled", True) else "disabled")
+        return "create", rid
+
+    row = existing
+    enabled = 1 if data.get("enabled", bool(row["enabled"])) else 0
+    fields = {
+        "cert_alias": (data.get("cert_alias") or row["cert_alias"]).strip(),
+        "cert_pem": (data.get("cert_pem") or row["cert_pem"]).strip(),
+        "issuer_pem": (data.get("issuer_pem") or row["issuer_pem"]).strip(),
+        "ocsp_uri": (data.get("ocsp_uri", row["ocsp_uri"]) or "").strip(),
+        "frequency_min": int(data.get("frequency_min", row["frequency_min"])),
+        "enabled": enabled,
+        "uptime_kuma_url": (normalize_kuma_url(raw_kuma)
+                            if kuma_provided else row["uptime_kuma_url"]),
+        "tests": _tests_to_db(data["tests"]) if "tests" in data else row["tests"],
+        "response_time_ms": (_int_or_none(data["response_time_ms"])
+                             if "response_time_ms" in data else row["response_time_ms"]),
+    }
+    next_run = row["next_run"]
+    if fields["cert_pem"] != row["cert_pem"] or fields["issuer_pem"] != row["issuer_pem"]:
+        next_run = now  # re-check immediately if cert material changed
+    db.execute(
+        """UPDATE responders SET cert_alias=?, cert_pem=?, issuer_pem=?, ocsp_uri=?,
+               frequency_min=?, enabled=?, uptime_kuma_url=?, tests=?,
+               response_time_ms=?, next_run=?, updated_at=? WHERE id=?""",
+        (
+            fields["cert_alias"], fields["cert_pem"], fields["issuer_pem"],
+            fields["ocsp_uri"], fields["frequency_min"], fields["enabled"],
+            fields["uptime_kuma_url"], fields["tests"], fields["response_time_ms"],
+            next_run, now, row["id"],
+        ),
+    )
+    if fields["enabled"] != int(bool(row["enabled"])):
+        add_audit(db, row["id"], "enabled" if fields["enabled"] else "disabled")
+    return "update", row["id"]
+
+
+@app.route("/api/export", methods=["GET"])
+def export_config():
+    """Export all responders (PEMs included, push token masked), settings and
+    maintenance windows as a single JSON document for backup / migration."""
+    return jsonify(_export_payload(get_db()))
+
+
+@app.route("/api/import", methods=["POST"])
+def import_config():
+    """Bulk create/update responders (and optionally settings + maintenance).
+
+    Admin-sensitive mutation: behind the auth gate and the shared CSRF-ish
+    `X-Requested-With` + JSON-body guard like every other mutation. Each
+    responder row is validated independently with `_validate_payload`; invalid
+    rows are reported as failures and never written, so one bad row cannot abort
+    the good rows. All valid writes are committed atomically at the very end, so
+    an unexpected mid-write error leaves the database untouched. `dry_run`
+    validates and reports the full plan without writing anything. Rows match
+    existing responders by explicit `id` or `cert_alias` (update), otherwise
+    create; `MAX_RESPONDERS` is enforced against creates.
+    """
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return jsonify({"message": "Request body must be a JSON object."}), 400
+
+    schema = body.get("schema")
+    if schema is not None and schema != EXPORT_SCHEMA:
+        return jsonify({"message": f"Unsupported export schema {schema!r}; "
+                                   f"expected {EXPORT_SCHEMA}."}), 400
+
+    dry_run = bool(body.get("dry_run", False))
+    responders_in = body.get("responders")
+    if responders_in is None:
+        responders_in = []
+    if not isinstance(responders_in, list):
+        return jsonify({"message": "'responders' must be a list."}), 400
+
+    db = get_db()
+    existing_count = db.execute("SELECT COUNT(*) AS n FROM responders").fetchone()["n"]
+    counts = {"create": 0, "update": 0, "skip": 0, "fail": 0}
+
+    # --- Plan (read-only): validate every row, decide create/update/fail. --- #
+    responder_results = []
+    to_apply = []  # (result_dict, row_data, existing_row)
+    projected_new = 0
+    for i, row_data in enumerate(responders_in):
+        res = {"index": i, "cert_alias": None, "id": None, "action": None, "reason": ""}
+        responder_results.append(res)
+        if not isinstance(row_data, dict):
+            res["action"], res["reason"] = "fail", "Row must be a JSON object."
+            counts["fail"] += 1
+            continue
+        res["cert_alias"] = (row_data.get("cert_alias") or "").strip() or None
+        errors = _validate_payload(row_data)
+        if errors:
+            res["action"], res["reason"] = "fail", "; ".join(errors)
+            counts["fail"] += 1
+            continue
+        existing = _match_existing_responder(db, row_data)
+        if existing is None:
+            if MAX_RESPONDERS > 0 and existing_count + projected_new >= MAX_RESPONDERS:
+                res["action"] = "fail"
+                res["reason"] = f"Responder limit ({MAX_RESPONDERS}) reached."
+                counts["fail"] += 1
+                continue
+            res["action"] = "create"
+            projected_new += 1
+        else:
+            res["action"], res["id"] = "update", existing["id"]
+        counts[res["action"]] += 1
+        to_apply.append((res, row_data, existing))
+
+    # --- Plan settings (optional). --- #
+    settings_in = body.get("settings")
+    apply_settings = bool(body.get("apply_settings", True))
+    settings_result = {"action": "skip", "keys": [], "reason": ""}
+    if settings_in is not None and not isinstance(settings_in, dict):
+        settings_result["reason"] = "'settings' must be a JSON object."
+    elif isinstance(settings_in, dict) and apply_settings:
+        settings_result["keys"] = [k for k in settings_in if k in DEFAULT_SETTINGS]
+        settings_result["action"] = "apply"
+    elif isinstance(settings_in, dict) and not apply_settings:
+        settings_result["reason"] = "apply_settings is false."
+
+    # --- Plan maintenance (optional). Dedupe identical windows for re-import. --- #
+    maint_in = body.get("maintenance")
+    apply_maint = bool(body.get("apply_maintenance", True))
+    maint_results = []
+    maint_to_apply = []  # (result_dict, create_payload)
+    if maint_in is not None and not isinstance(maint_in, list):
+        return jsonify({"message": "'maintenance' must be a list."}), 400
+    if isinstance(maint_in, list) and apply_maint:
+        for i, mw in enumerate(maint_in):
+            mr = {"index": i, "action": None, "reason": ""}
+            maint_results.append(mr)
+            if not isinstance(mw, dict):
+                mr["action"], mr["reason"] = "fail", "Row must be a JSON object."
+                continue
+            alias = mw.get("responder_cert_alias")
+            if alias in (None, ""):
+                rid = None
+            else:
+                rrow = db.execute(
+                    "SELECT id FROM responders WHERE cert_alias=? ORDER BY id LIMIT 1",
+                    (alias,),
+                ).fetchone()
+                if not rrow:
+                    mr["action"] = "fail"
+                    mr["reason"] = f"Unknown responder_cert_alias {alias!r}."
+                    continue
+                rid = rrow["id"]
+            s, e = _parse_ts(mw.get("start")), _parse_ts(mw.get("end"))
+            if not s or not e or e <= s:
+                mr["action"] = "fail"
+                mr["reason"] = "Valid 'start' and 'end' (end after start) are required."
+                continue
+            comment = (mw.get("comment") or "").strip()
+            dup = db.execute(
+                "SELECT 1 FROM maintenance_windows WHERE responder_id IS ? "
+                "AND start_ts=? AND end_ts=? AND comment=?",
+                (rid, s.isoformat(), e.isoformat(), comment),
+            ).fetchone()
+            if dup:
+                mr["action"], mr["reason"] = "skip", "Duplicate window."
+                continue
+            mr["action"] = "create"
+            maint_to_apply.append((mr, {"start": mw.get("start"), "end": mw.get("end"),
+                                        "comment": comment, "responder_id": rid}))
+
+    # --- Apply (unless dry_run): one atomic commit; rollback on any error. --- #
+    if not dry_run:
+        try:
+            for res, row_data, existing in to_apply:
+                _, rid = _import_responder_row(db, row_data, existing)
+                res["id"] = rid
+            if settings_result["action"] == "apply":
+                _apply_settings(db, settings_in)
+            for mr, payload in maint_to_apply:
+                _, err = _create_maintenance_window(db, payload)
+                if err:  # should not happen (pre-validated), but stay safe
+                    mr["action"], mr["reason"] = "fail", err
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
+
+    return jsonify({
+        "dry_run": dry_run,
+        "schema": EXPORT_SCHEMA,
+        "counts": counts,
+        "responders": responder_results,
+        "settings": settings_result,
+        "maintenance": maint_results,
+    })
 
 
 # Initialise DB + scheduler at import time (works under gunicorn too).

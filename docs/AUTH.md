@@ -7,10 +7,22 @@ OCSP Monitor supports two sign-in methods, which can be used together:
 - A **local username/password** account (argon2id-hashed), as a fallback and a
   break-glass recovery path.
 
-This app has **no roles or per-object permissions** — it is a single shared
-monitor. The authorization model is therefore simple: **any authenticated user
-has full access.** You can optionally restrict *who may sign in via the IdP* to
-members of specific groups (see [Restricting SSO to groups](#restricting-sso-to-groups)).
+The app has **two roles** (see [Roles](#roles-admin-vs-viewer)):
+
+- **`admin`** — full read/write access (create/update/delete responders and
+  maintenance windows, run on-demand checks, change settings).
+- **`viewer`** — read-only: may load every page and `GET` endpoint and view the
+  reports, but any mutating request (`POST`/`PUT`/`PATCH`/`DELETE`) is refused
+  with `403`.
+
+You can also restrict *who may sign in via the IdP* to members of specific
+groups (see [Restricting SSO to groups](#restricting-sso-to-groups)).
+
+> **Changed in this release.** Earlier versions had **no roles**: every
+> authenticated user had full access. Now a non-admin authenticated user is a
+> read-only **viewer**. OIDC users are **viewers by default** and become admins
+> only via `OCSPMON_OIDC_ADMIN_GROUPS` (below); the break-glass local admin
+> stays an admin. This is fail-closed — an unmapped user gets least privilege.
 
 ## Fail-closed by default
 
@@ -58,6 +70,41 @@ gives you local login only.
 - The OIDC flow uses **state** (CSRF) and **nonce** (ID-token replay) validation,
   handled by authlib, and works behind an HTTPS reverse proxy and under a URL
   subpath.
+
+## Roles (admin vs viewer)
+
+Permissions are derived from the users table's `is_admin` flag — there is no
+separate role column and no schema change:
+
+- **admin** (`is_admin = 1`) — full read/write.
+- **viewer** (`is_admin = 0`, the default for any authenticated non-admin) —
+  read-only.
+
+**Enforcement is by HTTP method**, in the single `before_request` auth gate.
+Once a request is authenticated:
+
+- **safe methods** (`GET`, `HEAD`, `OPTIONS`) are allowed for everyone;
+- any **mutating method** (`POST`, `PUT`, `PATCH`, `DELETE`) requires the admin
+  role — a viewer gets `403`.
+
+This covers every write uniformly: creating/updating/deleting responders,
+enable/disable, editing history, maintenance windows, **settings writes**, and
+the on-demand `/check` (a mutation, so **admin-only**). There is no viewer
+exception list: the one read-that-is-a-POST,
+`POST /api/responders/<id>/kuma-url`, reveals a secret push token and so stays
+admin-only under least privilege.
+
+Who is an admin:
+
+- The **break-glass local admin** (`OCSPMON_BOOTSTRAP_ADMIN_*`) is always
+  provisioned as an admin.
+- **OIDC users** default to **viewer** and are promoted to admin only when they
+  belong to a group listed in `OCSPMON_OIDC_ADMIN_GROUPS` (see
+  [Mapping SSO groups to the admin role](#mapping-sso-groups-to-the-admin-role)).
+  The role is re-derived from the group claim on **every** login, so both
+  promotion and demotion take effect at the user's next sign-in.
+- Other local accounts can be made admins or viewers by setting `is_admin` in
+  the `users` table directly.
 
 ## Turning auth on (local login)
 
@@ -148,6 +195,27 @@ A user whose group claim (`OCSPMON_OIDC_GROUP_CLAIM`, default `groups`) shares n
 value with the allowlist is refused with `403` at the callback. Group names are
 matched exactly. Leave the variable empty to allow all authenticated users.
 
+### Mapping SSO groups to the admin role
+
+By default every OIDC user who signs in is a read-only **viewer**. To grant the
+**admin** role to members of specific groups, list them (comma-separated):
+
+```ini
+OCSPMON_OIDC_ADMIN_GROUPS=ocsp-admins
+```
+
+The admin group is matched against the same group claim
+(`OCSPMON_OIDC_GROUP_CLAIM`). A user in any listed group becomes an admin;
+everyone else is a viewer. **Fail-closed:** if `OCSPMON_OIDC_ADMIN_GROUPS` is
+empty (the default) or the user matches none of it, they get least privilege
+(viewer) — so no OIDC user is an admin until you opt in, and the break-glass
+local admin remains your way in. The role is recomputed on every login, so
+removing a user from the admin group demotes them at their next sign-in.
+
+`OCSPMON_OIDC_ALLOWED_GROUPS` (who may sign in) and `OCSPMON_OIDC_ADMIN_GROUPS`
+(who is an admin) are independent: typically the admin groups are a subset of,
+or disjoint from, the allowed groups.
+
 ### SSO-only
 
 To hide the local form and accept only SSO, set:
@@ -175,6 +243,73 @@ The break-glass admin still works for recovery when the IdP is unavailable.
 > them if ever exposed (new secret in authentik; a fresh `openssl rand -hex 32`
 > session secret — which signs out all existing sessions).
 
+## API tokens (non-interactive access)
+
+Session cookies are great for a browser but awkward for a cron job or a CI
+pipeline. For those, the API also accepts a **scoped bearer token**, validated
+by the same auth gate as an **alternative** to a session:
+
+```
+Authorization: Bearer <token>
+```
+
+### Scopes
+
+| Scope | Allows |
+| --- | --- |
+| `read` | Every `GET` endpoint, including the report endpoints. Any mutating method (`POST`/`PUT`/`DELETE`) is refused with **403**. |
+| `readwrite` | Full access, the same as a signed-in user. |
+
+### How tokens are stored and checked
+
+- Tokens are stored **only as argon2id hashes** (the same passlib context used
+  for local passwords). The plaintext is shown once at creation and is **never
+  stored or logged**.
+- A presented token is compared against the active tokens with passlib's
+  **constant-time** verify.
+- **Fail closed:** with no token configured, token auth is inert — any bearer
+  value is rejected. An invalid or revoked token is **401**. A bearer header is
+  always treated as a token-auth attempt: it must validate, and never silently
+  falls through to the session gate.
+- The `X-Requested-With` CSRF header is **not** required for bearer-authenticated
+  requests (it defends cookie auth, which browsers send automatically; the
+  `Authorization` header is not). Rate limiting still applies.
+
+### Seeding tokens from the environment
+
+Set either or both (treat them as secrets — e.g. `openssl rand -hex 32`):
+
+```ini
+OCSPMON_API_TOKEN=<read-write token>
+OCSPMON_API_TOKEN_READONLY=<read-only token>
+```
+
+The environment is the source of truth for these two **bootstrap** tokens:
+rotating a value replaces the stored hash on the next start, and unsetting a
+variable retires (deactivates) its token. To revoke a bootstrap token, unset it
+and recreate the container.
+
+### Managing tokens at runtime (admin only)
+
+A signed-in **admin** can mint and revoke additional tokens. These endpoints
+require an admin *session* — a bearer token can never manage tokens:
+
+```bash
+# Create (the plaintext token is returned ONCE — store it now):
+curl -X POST https://host/api/auth/tokens \
+  -H "X-Requested-With: XMLHttpRequest" -H "Content-Type: application/json" \
+  --cookie "$SESSION" -d '{"name":"ci-pipeline","scope":"read"}'
+
+# List (metadata only; the secret is never returned):
+curl --cookie "$SESSION" https://host/api/auth/tokens
+
+# Revoke:
+curl -X DELETE https://host/api/auth/tokens/3 \
+  -H "X-Requested-With: XMLHttpRequest" --cookie "$SESSION"
+```
+
+A revoked token stops working immediately (next request is `401`).
+
 ## Configuration reference
 
 | Variable | Default | Purpose |
@@ -193,7 +328,10 @@ The break-glass admin still works for recovery when the IdP is unavailable.
 | `OCSPMON_OIDC_SCOPES` | `openid email profile` | Requested scopes. |
 | `OCSPMON_OIDC_GROUP_CLAIM` | `groups` | Claim listing the user's groups. |
 | `OCSPMON_OIDC_ALLOWED_GROUPS` | *(empty = all)* | Comma-separated groups allowed to sign in via SSO. |
+| `OCSPMON_OIDC_ADMIN_GROUPS` | *(empty = none)* | Comma-separated groups whose members get the **admin** role; everyone else is a read-only **viewer** (fail-closed). |
 | `OCSPMON_PUBLIC_BASE_URL` | *(derived)* | External origin for building the OIDC redirect URI. |
+| `OCSPMON_API_TOKEN` | *(none)* | Seed a **read-write** bootstrap API token. Stored hashed; empty disables it. |
+| `OCSPMON_API_TOKEN_READONLY` | *(none)* | Seed a **read-only** bootstrap API token (GET + reports). Stored hashed; empty disables it. |
 
 ## Endpoints
 
@@ -204,8 +342,14 @@ The break-glass admin still works for recovery when the IdP is unavailable.
 | `POST` | `/api/auth/login` | public | Local login (JSON `{username, password}`; needs `X-Requested-With`). |
 | `GET` | `/api/auth/oidc/login` | public | Begin the OIDC flow (redirects to the IdP). |
 | `GET` | `/api/auth/oidc/callback` | public | OIDC redirect URI (validates state + nonce). |
-| `GET` | `/api/auth/me` | required | The current user. |
+| `GET` | `/api/auth/me` | required | The current user (`{…, is_admin, role}`; `role` is `admin` or `viewer`). |
 | `POST` | `/api/auth/logout` | required | Clear the session. |
+| `GET` | `/api/auth/tokens` | admin session | List API tokens (metadata only). |
+| `POST` | `/api/auth/tokens` | admin session | Create a token (`{name, scope}`); returns the plaintext once. |
+| `DELETE` | `/api/auth/tokens/{id}` | admin session | Revoke a token. |
+
+Any other API route also accepts a valid `Authorization: Bearer <token>` in
+place of a session (subject to the token's scope).
 
 ## Dependencies & security pinning
 

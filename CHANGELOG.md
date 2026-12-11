@@ -6,6 +6,69 @@ entries under **Unreleased** into a dated version section.
 
 ## Unreleased
 
+- Persist a per-check response-time time series: a new `samples` table records
+  one row on every check (not just on status changes), exposed via
+  `GET /api/responders/{id}/response-times` with the same `from`/`to` window
+  params as the report endpoints. The series is capped per responder by
+  `OCSPMON_SAMPLE_LIMIT` (default `HISTORY_LIMIT`) and pruned on write.
+- Add a **Subject-cert expiry** verification test (#42): warns/fails when the
+  monitored certificate's own `notAfter` is within a configurable lead time (or
+  already past), independent of OCSP-response freshness. Opt-in, with a global
+  default lead time (`default_cert_expiry_warn_days`, seeded from the new
+  `OCSPMON_CERT_EXPIRY_WARN_DAYS` env var) and a per-responder
+  `cert_expiry_warn_days` override (additive DB migration). A lead time of 0
+  keeps it lenient, so existing deployments are unaffected. Shown as a pill in
+  the dashboard and catalogued by `/api/tests`.
+- Add pluggable notification channels (email/SMTP and a generic JSON webhook)
+  alongside the existing Uptime Kuma push. Alerts fire on status **transitions**
+  with **flap suppression**: a "down" alert only after
+  `OCSPMON_ALERT_FAILURE_THRESHOLD` (default 3) consecutive failing checks, and a
+  single recovery notice. Configured via `OCSPMON_*` env vars and a safe no-op
+  until configured. Email uses stdlib `smtplib` (no new dependency); the webhook
+  URL is egress-checked (SSRF policy) and masked in logs, and SMTP credentials
+  are read from the environment only and never logged. Adds additive
+  `alert_failures` / `alert_active` columns to the `responders` table.
+- Add bulk config export/import & backup (issue #41): `GET /api/export` dumps all
+  responders (PEMs included, Uptime Kuma push token masked), settings and
+  maintenance windows as one JSON document, and `POST /api/import` creates/updates
+  from it. Rows match existing responders by explicit `id` or `cert_alias`; every
+  row is validated independently and reported per-row (`create`/`update`/`skip`/
+  `fail` + reason), invalid rows never abort the good ones, valid writes commit
+  atomically, and `dry_run` validates without writing. Masked push URLs are not
+  written back, so an in-place re-import preserves the stored token. Respects
+  `MAX_RESPONDERS` and the existing auth / `X-Requested-With` / rate-limit guards.
+- Add a Prometheus `/metrics` endpoint (OpenMetrics text exposition) for
+  Grafana/Alertmanager: per-responder gauges `ocspmon_responder_up`,
+  `ocspmon_responder_enabled`, `ocspmon_response_time_ms` and
+  `ocspmon_last_check_age_seconds` (labelled by `responder` id + `alias` only),
+  plus `ocspmon_responders_total` / `ocspmon_responders_enabled`. Hand-rolled
+  (no new dependency). Fail-closed: gated by an optional dedicated bearer token
+  `OCSPMON_METRICS_TOKEN` (constant-time compare); public only in open mode when
+  no token is set, otherwise the token is required.
+- Add **role-based access control** (`admin` vs `viewer`), built on the existing
+  `users.is_admin` flag (no schema change). A `viewer` is any authenticated
+  non-admin and is **read-only**: the `before_request` auth gate now allows safe
+  methods (GET/HEAD/OPTIONS) for everyone but refuses any mutating request
+  (POST/PUT/PATCH/DELETE), including settings writes and the on-demand `/check`,
+  with `403` unless the user is an admin. OIDC roles are derived from the group
+  claim via the new `OCSPMON_OIDC_ADMIN_GROUPS` (fail-closed: an unmapped user
+  gets least privilege, i.e. viewer) and re-synced on every login; the
+  break-glass local admin stays an admin. `GET /api/auth/me` now returns `role`.
+  **Behaviour change:** this replaces the previously documented "no roles — any
+  authenticated user has full access" model; OIDC users are now viewers until
+  added to an admin group. See `docs/AUTH.md`.
+- Add scoped, hashed **API tokens** for non-interactive access (cron/CI).
+  Presented as `Authorization: Bearer <token>` and validated in the auth gate as
+  an alternative to a session. Two scopes: `read` (GET endpoints + reports;
+  mutating methods get `403`) and `readwrite` (full access). Tokens are stored
+  only as argon2id hashes (never plaintext, never logged) and compared with a
+  constant-time verify. Seed via `OCSPMON_API_TOKEN` (read-write) /
+  `OCSPMON_API_TOKEN_READONLY` (read-only), and/or manage at runtime through the
+  admin-only `GET/POST /api/auth/tokens` and `DELETE /api/auth/tokens/<id>`
+  (revoke) endpoints. Fail-closed: with no token configured, token auth is inert
+  and any bearer value is rejected; an invalid or revoked token is `401`.
+  Rate limiting and the per-IP guards still apply. See `docs/AUTH.md`.
+
 ## v1.2.0 - 2026-12-11
 
 - Add authentication: OIDC SSO (authlib, matched on the stable `sub` claim) and

@@ -5,10 +5,13 @@ Adapted from the reference implementation in ``jgoodloe/ocspcrltesting``
 ``security.py`` and ``docs/AUTH.md``), reworked for THIS app's stack and model:
 
   * Single-process **Flask + SQLite**, not FastAPI/async/Postgres.
-  * **No roles or workspaces** — so, per the brief, any authenticated user gets
-    full access. An optional ``OCSPMON_OIDC_ALLOWED_GROUPS`` restricts who may
-    sign in via the IdP (the single-knob analogue of the reference's
-    group→role mapping).
+  * **Two roles, built on the users table's ``is_admin`` flag**: an ``admin``
+    has full read/write access; a ``viewer`` (any authenticated non-admin) may
+    only read. Enforcement is by HTTP method in the ``before_request`` gate —
+    safe methods (GET/HEAD/OPTIONS) for everyone, mutating methods for admins.
+    ``OCSPMON_OIDC_ALLOWED_GROUPS`` still restricts who may sign in via the IdP;
+    ``OCSPMON_OIDC_ADMIN_GROUPS`` maps IdP groups to the admin role (fail
+    closed: an unmapped user gets least privilege, i.e. viewer).
 
 Behaviours preserved from the reference:
 
@@ -39,7 +42,7 @@ from contextlib import closing
 from datetime import datetime, timezone
 
 from flask import (
-    abort, current_app, jsonify, redirect, render_template, request,
+    abort, current_app, g, jsonify, redirect, render_template, request,
     session as flask_session, url_for,
 )
 from itsdangerous import BadSignature
@@ -107,8 +110,26 @@ def local_login_enabled():
     return _env_bool("OCSPMON_LOCAL_LOGIN_ENABLED", True)
 
 
+def api_token_bootstrap():
+    """Read-write bootstrap API token (plaintext) seeded from the environment."""
+    return _env("OCSPMON_API_TOKEN")
+
+
+def api_token_bootstrap_readonly():
+    """Read-only bootstrap API token (plaintext) seeded from the environment."""
+    return _env("OCSPMON_API_TOKEN_READONLY")
+
+
 def allow_open_mode():
     return _env_bool("OCSPMON_ALLOW_OPEN_MODE", False)
+
+
+def metrics_token():
+    """Dedicated bearer token for the Prometheus ``/metrics`` endpoint.
+
+    Independent of the user-auth layer so a scraper can be granted metrics
+    access without a session. Read live (no cache) like the rest of config."""
+    return _env("OCSPMON_METRICS_TOKEN").strip()
 
 
 def oidc_issuer():
@@ -133,6 +154,14 @@ def oidc_group_claim():
 
 def oidc_allowed_groups():
     return [g.strip() for g in _env("OCSPMON_OIDC_ALLOWED_GROUPS", "").split(",") if g.strip()]
+
+
+def oidc_admin_groups():
+    """Groups whose members are provisioned as ``admin``. Everyone else who is
+    allowed to sign in becomes a read-only ``viewer`` (fail-closed: an unmapped
+    user gets least privilege). Empty (the default) => no OIDC user is an admin;
+    the break-glass local admin is then the only admin."""
+    return [g.strip() for g in _env("OCSPMON_OIDC_ADMIN_GROUPS", "").split(",") if g.strip()]
 
 
 def public_base_url():
@@ -203,23 +232,28 @@ def _touch_last_login(db, uid):
     db.commit()
 
 
-def get_or_create_oidc_user(db, subject, email, display_name):
+def get_or_create_oidc_user(db, subject, email, display_name, is_admin=False):
     """Match on the OIDC ``sub`` (never email), provisioning on first login.
-    Email/name are display-only and refreshed each login (they can change)."""
+    Email/name are display-only and refreshed each login (they can change).
+
+    ``is_admin`` is derived from the IdP group claim on every login and
+    re-synced here, so a user's role always reflects their current group
+    membership (promotion *and* demotion propagate at next sign-in)."""
+    admin_flag = 1 if is_admin else 0
     row = _get_user(db, "oidc", subject)
     if row is None:
         db.execute(
-            "INSERT INTO users (provider, subject, email, display_name, is_active, created_at) "
-            "VALUES ('oidc', ?, ?, ?, 1, ?)",
-            (subject, email, display_name or email or subject, _now_iso()),
+            "INSERT INTO users (provider, subject, email, display_name, is_admin, is_active, created_at) "
+            "VALUES ('oidc', ?, ?, ?, ?, 1, ?)",
+            (subject, email, display_name or email or subject, admin_flag, _now_iso()),
         )
         db.commit()
         row = _get_user(db, "oidc", subject)
-        log.info("provisioned OIDC user sub=%s", subject)
+        log.info("provisioned OIDC user sub=%s role=%s", subject, "admin" if is_admin else "viewer")
     else:
         db.execute(
-            "UPDATE users SET email=COALESCE(?, email), display_name=COALESCE(?, display_name) WHERE id=?",
-            (email, display_name, row["id"]),
+            "UPDATE users SET email=COALESCE(?, email), display_name=COALESCE(?, display_name), is_admin=? WHERE id=?",
+            (email, display_name, admin_flag, row["id"]),
         )
         db.commit()
     _touch_last_login(db, row["id"])
@@ -247,6 +281,137 @@ def ensure_bootstrap_admin(db):
             (hash_password(pw), row["id"]),
         )
     db.commit()
+
+
+# --------------------------------------------------------------------------- #
+# API tokens (scoped, hashed) — non-interactive access for cron/CI.
+#
+# Tokens authenticate via `Authorization: Bearer <token>` as an ALTERNATIVE to a
+# session. They are stored ONLY as argon2id hashes (reusing the password context)
+# and compared with passlib's constant-time verify; the plaintext is shown once
+# at creation and never stored or logged. Two scopes:
+#
+#   * 'read'      — GET endpoints and reports only; 403 on any mutating method.
+#   * 'readwrite' — full access (same as a session), still CSRF/rate-limited.
+#
+# Fail closed: with no active token, a presented bearer token simply never
+# matches (401); without a bearer header, token auth is inert and the usual
+# session gate applies.
+# --------------------------------------------------------------------------- #
+SCOPE_READ = "read"
+SCOPE_READWRITE = "readwrite"
+_SCOPES = (SCOPE_READ, SCOPE_READWRITE)
+
+# Stable names for the env-seeded bootstrap tokens so re-seeding updates in place.
+_BOOTSTRAP_RW_NAME = "bootstrap"
+_BOOTSTRAP_RO_NAME = "bootstrap-readonly"
+
+API_TOKENS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS api_tokens (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    name         TEXT NOT NULL UNIQUE,
+    token_hash   TEXT NOT NULL,              -- argon2id hash; never the plaintext
+    scope        TEXT NOT NULL,              -- 'read' | 'readwrite'
+    is_active    INTEGER NOT NULL DEFAULT 1,
+    created_at   TEXT NOT NULL,
+    last_used_at TEXT
+);
+"""
+
+
+def _normalize_scope(scope):
+    scope = (scope or "").strip().lower()
+    return scope if scope in _SCOPES else None
+
+
+def ensure_bootstrap_tokens(db):
+    """Seed/refresh the env-provided bootstrap tokens. The environment is the
+    source of truth for these rows: a rotated value updates the stored hash and
+    reactivates the row, so they always reflect the current env. To retire a
+    bootstrap token, unset its variable (then it is deactivated on next start).
+    DB-created tokens are never touched here, so their revocation sticks."""
+    specs = [
+        (_BOOTSTRAP_RW_NAME, SCOPE_READWRITE, api_token_bootstrap()),
+        (_BOOTSTRAP_RO_NAME, SCOPE_READ, api_token_bootstrap_readonly()),
+    ]
+    for name, scope, secret in specs:
+        row = db.execute("SELECT * FROM api_tokens WHERE name=?", (name,)).fetchone()
+        secret = (secret or "").strip()
+        if not secret:
+            # Variable unset: deactivate any previously-seeded row (fail closed).
+            if row is not None and row["is_active"]:
+                db.execute("UPDATE api_tokens SET is_active=0 WHERE id=?", (row["id"],))
+            continue
+        if row is None:
+            db.execute(
+                "INSERT INTO api_tokens (name, token_hash, scope, is_active, created_at) "
+                "VALUES (?, ?, ?, 1, ?)",
+                (name, hash_password(secret), scope, _now_iso()),
+            )
+            log.info("seeded bootstrap API token '%s' (scope=%s)", name, scope)
+        elif (not row["is_active"] or row["scope"] != scope
+              or not verify_password(secret, row["token_hash"])):
+            db.execute(
+                "UPDATE api_tokens SET token_hash=?, scope=?, is_active=1 WHERE id=?",
+                (hash_password(secret), scope, row["id"]),
+            )
+            log.info("refreshed bootstrap API token '%s' (scope=%s)", name, scope)
+    db.commit()
+
+
+def create_api_token(db, name, scope, *, token=None):
+    """Create an active token row and return (id, plaintext). The plaintext is
+    generated (or caller-supplied) here and returned to the caller ONCE; only its
+    hash is persisted."""
+    scope = _normalize_scope(scope) or SCOPE_READ
+    token = token or ("ocspm_" + secrets.token_urlsafe(32))
+    cur = db.execute(
+        "INSERT INTO api_tokens (name, token_hash, scope, is_active, created_at) "
+        "VALUES (?, ?, ?, 1, ?)",
+        (name, hash_password(token), scope, _now_iso()),
+    )
+    db.commit()
+    return cur.lastrowid, token
+
+
+def revoke_api_token(db, token_id):
+    """Deactivate a token by id. Returns True if a row was affected."""
+    cur = db.execute("UPDATE api_tokens SET is_active=0 WHERE id=? AND is_active=1", (token_id,))
+    db.commit()
+    return cur.rowcount > 0
+
+
+def _bearer_token():
+    """The presented bearer credential, or None if no bearer header is sent."""
+    header = request.headers.get("Authorization", "")
+    scheme, _, value = header.partition(" ")
+    if scheme.strip().lower() != "bearer":
+        return None
+    value = value.strip()
+    return value or None
+
+
+def authenticate_token():
+    """Validate the presented bearer token against the active tokens and return
+    its scope, or None if there is no valid token. Comparison is argon2id verify
+    (constant-time per candidate). On success the row's last_used_at is touched.
+
+    Returns None both when no bearer header is present and when the presented
+    value matches no active token — the caller distinguishes those cases via
+    ``_bearer_token()``."""
+    token = _bearer_token()
+    if not token:
+        return None
+    db = _get_db()
+    rows = db.execute(
+        "SELECT id, scope, token_hash FROM api_tokens WHERE is_active=1"
+    ).fetchall()
+    for row in rows:
+        if verify_password(token, row["token_hash"]):
+            db.execute("UPDATE api_tokens SET last_used_at=? WHERE id=?", (_now_iso(), row["id"]))
+            db.commit()
+            return row["scope"]
+    return None
 
 
 # --------------------------------------------------------------------------- #
@@ -278,6 +443,27 @@ def current_user():
     if row is None or not row["is_active"]:
         return None
     return row
+
+
+# --------------------------------------------------------------------------- #
+# Roles. Permissions are derived from the users table's ``is_admin`` flag: an
+# admin has full read/write access, a viewer may only read. Fail closed — any
+# authenticated user who is not an admin is a viewer (least privilege).
+# --------------------------------------------------------------------------- #
+ROLE_ADMIN = "admin"
+ROLE_VIEWER = "viewer"
+
+
+def role_for_user(row):
+    """Map a user row to its role. None in, None out (no session)."""
+    if row is None:
+        return None
+    return ROLE_ADMIN if row["is_admin"] else ROLE_VIEWER
+
+
+def current_role():
+    """The authenticated user's role, or None when unauthenticated."""
+    return role_for_user(current_user())
 
 
 def _login(db, uid):
@@ -363,6 +549,56 @@ _PUBLIC_PATHS = {
     "/api/auth/oidc/callback",
 }
 
+# Methods that never mutate state; a viewer may use them freely.
+_SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+
+# Non-safe-method requests that a viewer may nonetheless make, because the route
+# is a read dressed as a POST (CSRF-hardening). Kept empty on purpose: the one
+# POST-that-reads, ``/api/responders/<id>/kuma-url``, reveals a secret push
+# token, so it stays admin-only under least privilege. Paths here are compared
+# after DispatcherMiddleware has stripped URL_PREFIX (so they are prefix-less).
+_VIEWER_WRITE_EXEMPT_PATHS = frozenset()
+
+
+def _bearer_token():
+    """Extract the presented bearer token from the Authorization header, or None.
+
+    Only the ``Bearer`` scheme is accepted (case-insensitively on the scheme)."""
+    header = request.headers.get("Authorization", "")
+    scheme, _, value = header.partition(" ")
+    if scheme.lower() != "bearer":
+        return None
+    value = value.strip()
+    return value or None
+
+
+def _metrics_denied():
+    """401 for an unauthorized ``/metrics`` request (plain text, not JSON: the
+    scraper speaks the exposition format, and this advertises how to authenticate)."""
+    return (
+        "Unauthorized\n", 401,
+        {"WWW-Authenticate": 'Bearer realm="metrics"',
+         "Content-Type": "text/plain; charset=utf-8"},
+    )
+
+
+def metrics_access_allowed():
+    """Fail-closed access decision for the ``/metrics`` endpoint, independent of
+    the session-auth layer.
+
+      * If ``OCSPMON_METRICS_TOKEN`` is set, a matching ``Authorization: Bearer``
+        token is required (constant-time compare) — in every mode.
+      * If no token is set, metrics are public ONLY when the app runs in open
+        mode (no user auth configured); otherwise access is denied.
+
+    Returns True when the request may proceed to the metrics route."""
+    token = metrics_token()
+    if token:
+        presented = _bearer_token()
+        return presented is not None and secrets.compare_digest(presented, token)
+    # No dedicated token configured: public only in open mode, else fail closed.
+    return not auth_active()
+
 
 def init_app(app, *, get_db, raw_db, now_iso):
     """Install authentication on the Flask app. Called once at import time.
@@ -403,8 +639,10 @@ def init_app(app, *, get_db, raw_db, now_iso):
 
     with closing(raw_db()) as db:
         db.executescript(USERS_SCHEMA)
+        db.executescript(API_TOKENS_SCHEMA)
         db.commit()
         ensure_bootstrap_admin(db)
+        ensure_bootstrap_tokens(db)
 
     _register_routes(app)
     log.info(
@@ -418,16 +656,53 @@ def _register_routes(app):
     # ---- enforcement -------------------------------------------------------
     @app.before_request
     def _require_auth():
+        # /metrics has its own fail-closed gate (a dedicated scraper token),
+        # evaluated before the user-auth logic so it works in open mode too and
+        # never rides on the session-auth layer. It is deliberately NOT in
+        # _PUBLIC_PATHS, which would leak metrics unconditionally.
+        if request.path == "/metrics":
+            return None if metrics_access_allowed() else _metrics_denied()
         if not auth_active():
             return None  # open mode: anonymous full access (opt-in only)
         path = request.path
         if path in _PUBLIC_PATHS or path.startswith("/static/"):
             return None
-        if current_user() is not None:
+        # API bearer token, as an ALTERNATIVE to a session. A bearer header is
+        # treated as a token-auth attempt: it must validate or the request is
+        # rejected (401) — it never silently falls through to the session gate.
+        if _bearer_token() is not None:
+            scope = authenticate_token()
+            if scope is None:
+                return jsonify({"message": "Invalid or revoked API token."}), 401
+            g.api_scope = scope
+            # A read-only token may not use mutating methods.
+            if request.method in ("POST", "PUT", "DELETE", "PATCH") and scope != SCOPE_READWRITE:
+                return jsonify({"message": "This API token is read-only."}), 403
             return None
-        if path.startswith("/api/"):
-            return jsonify({"message": "Authentication required."}), 401
-        return redirect((_url_prefix() or "") + "/login")
+        # Otherwise require a session user.
+        user = current_user()
+        if user is None:
+            if path.startswith("/api/"):
+                return jsonify({"message": "Authentication required."}), 401
+            return redirect((_url_prefix() or "") + "/login")
+        # Authenticated. Enforce the role: a viewer (non-admin) may only read.
+        # Any mutating method (POST/PUT/PATCH/DELETE) is forbidden unless the
+        # route is an explicit read-only exception. Fail closed — non-admin is a
+        # viewer regardless of provider.
+        if (
+            request.method not in _SAFE_METHODS
+            and path not in _VIEWER_WRITE_EXEMPT_PATHS
+            and not user["is_admin"]
+        ):
+            log.info(
+                "viewer %s:%s denied %s %s (admin required)",
+                user["provider"], user["subject"], request.method, path,
+            )
+            return jsonify({
+                "message": "Forbidden: your account is read-only (viewer). "
+                           "This action requires the admin role.",
+            }), 403
+        return None
 
     # ---- login page --------------------------------------------------------
     @app.route("/login")
@@ -461,12 +736,79 @@ def _register_routes(app):
         return jsonify({
             "id": u["id"], "provider": u["provider"], "subject": u["subject"],
             "email": u["email"], "display_name": u["display_name"],
-            "is_admin": bool(u["is_admin"]),
+            "is_admin": bool(u["is_admin"]), "role": role_for_user(u),
         })
 
     @app.route("/api/auth/logout", methods=["POST"])
     def auth_logout():
         flask_session.clear()
+        return ("", 204)
+
+    # ---- API token management (admin session only) ------------------------
+    # These are deliberately gated on an admin *session*, not a token, so a
+    # leaked token can never mint or inspect other tokens (current_user() is
+    # None for a bearer-authenticated request).
+    def _require_admin_session():
+        u = current_user()
+        if u is None:
+            return jsonify({"message": "Authentication required."}), 401
+        if not u["is_admin"]:
+            return jsonify({"message": "Administrator privileges required."}), 403
+        return None
+
+    def _token_public(row):
+        return {
+            "id": row["id"],
+            "name": row["name"],
+            "scope": row["scope"],
+            "is_active": bool(row["is_active"]),
+            "created_at": row["created_at"],
+            "last_used_at": row["last_used_at"],
+        }
+
+    @app.route("/api/auth/tokens", methods=["GET"])
+    def list_tokens():
+        denied = _require_admin_session()
+        if denied:
+            return denied
+        db = _get_db()
+        rows = db.execute(
+            "SELECT * FROM api_tokens ORDER BY id"
+        ).fetchall()
+        return jsonify({"tokens": [_token_public(r) for r in rows]})
+
+    @app.route("/api/auth/tokens", methods=["POST"])
+    def create_token():
+        denied = _require_admin_session()
+        if denied:
+            return denied
+        data = request.get_json(silent=True) or {}
+        name = (data.get("name") or "").strip()
+        if not name:
+            return jsonify({"message": "A token name is required."}), 400
+        scope = _normalize_scope(data.get("scope"))
+        if scope is None:
+            return jsonify({"message": "scope must be 'read' or 'readwrite'."}), 400
+        db = _get_db()
+        if db.execute("SELECT 1 FROM api_tokens WHERE name=?", (name,)).fetchone():
+            return jsonify({"message": "A token with that name already exists."}), 409
+        token_id, plaintext = create_api_token(db, name, scope)
+        # token_id is the integer DB row id; coerce it explicitly so no string
+        # from the create call's return tuple can reach the audit log. The
+        # plaintext secret is returned exactly once below and is never logged.
+        row_id = int(token_id)
+        log.info("created API token id=%d name=%r scope=%s", row_id, name, scope)
+        return jsonify({"id": row_id, "name": name, "scope": scope, "token": plaintext}), 201
+
+    @app.route("/api/auth/tokens/<int:token_id>", methods=["DELETE"])
+    def delete_token(token_id):
+        denied = _require_admin_session()
+        if denied:
+            return denied
+        db = _get_db()
+        if not revoke_api_token(db, token_id):
+            return jsonify({"message": "No such active token."}), 404
+        log.info("revoked API token id=%s", token_id)
         return ("", 204)
 
     # ---- local username/password ------------------------------------------
@@ -529,7 +871,15 @@ def _register_routes(app):
             log.info("OIDC user sub=%s rejected: not in an allowed group", sub)
             return jsonify({"message": "Your account is not permitted to access this app."}), 403
 
+        # Derive the role from the same group claim. Admin only when the user is
+        # in a configured admin group; otherwise viewer. Fail closed: with no
+        # admin group configured (or no match), the user gets least privilege.
+        admin_groups = oidc_admin_groups()
+        is_admin = bool(admin_groups) and bool(set(groups) & set(admin_groups))
+
         db = _get_db()
-        uid = get_or_create_oidc_user(db, str(sub), claims.get("email"), claims.get("name"))
+        uid = get_or_create_oidc_user(
+            db, str(sub), claims.get("email"), claims.get("name"), is_admin=is_admin
+        )
         _login(db, uid)
         return redirect((_url_prefix() or "") + "/")

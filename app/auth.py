@@ -793,9 +793,12 @@ def _register_routes(app):
         if db.execute("SELECT 1 FROM api_tokens WHERE name=?", (name,)).fetchone():
             return jsonify({"message": "A token with that name already exists."}), 409
         token_id, plaintext = create_api_token(db, name, scope)
-        log.info("created API token id=%s name=%r scope=%s", token_id, name, scope)
-        # The plaintext is returned exactly once; it is never stored or logged.
-        return jsonify({"id": token_id, "name": name, "scope": scope, "token": plaintext}), 201
+        # token_id is the integer DB row id; coerce it explicitly so no string
+        # from the create call's return tuple can reach the audit log. The
+        # plaintext secret is returned exactly once below and is never logged.
+        row_id = int(token_id)
+        log.info("created API token id=%d name=%r scope=%s", row_id, name, scope)
+        return jsonify({"id": row_id, "name": name, "scope": scope, "token": plaintext}), 201
 
     @app.route("/api/auth/tokens/<int:token_id>", methods=["DELETE"])
     def delete_token(token_id):

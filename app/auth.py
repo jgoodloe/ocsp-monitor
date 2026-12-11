@@ -42,7 +42,7 @@ from contextlib import closing
 from datetime import datetime, timezone
 
 from flask import (
-    abort, current_app, jsonify, redirect, render_template, request,
+    abort, current_app, g, jsonify, redirect, render_template, request,
     session as flask_session, url_for,
 )
 from itsdangerous import BadSignature
@@ -108,6 +108,16 @@ def bootstrap_admin_password():
 
 def local_login_enabled():
     return _env_bool("OCSPMON_LOCAL_LOGIN_ENABLED", True)
+
+
+def api_token_bootstrap():
+    """Read-write bootstrap API token (plaintext) seeded from the environment."""
+    return _env("OCSPMON_API_TOKEN")
+
+
+def api_token_bootstrap_readonly():
+    """Read-only bootstrap API token (plaintext) seeded from the environment."""
+    return _env("OCSPMON_API_TOKEN_READONLY")
 
 
 def allow_open_mode():
@@ -271,6 +281,137 @@ def ensure_bootstrap_admin(db):
             (hash_password(pw), row["id"]),
         )
     db.commit()
+
+
+# --------------------------------------------------------------------------- #
+# API tokens (scoped, hashed) — non-interactive access for cron/CI.
+#
+# Tokens authenticate via `Authorization: Bearer <token>` as an ALTERNATIVE to a
+# session. They are stored ONLY as argon2id hashes (reusing the password context)
+# and compared with passlib's constant-time verify; the plaintext is shown once
+# at creation and never stored or logged. Two scopes:
+#
+#   * 'read'      — GET endpoints and reports only; 403 on any mutating method.
+#   * 'readwrite' — full access (same as a session), still CSRF/rate-limited.
+#
+# Fail closed: with no active token, a presented bearer token simply never
+# matches (401); without a bearer header, token auth is inert and the usual
+# session gate applies.
+# --------------------------------------------------------------------------- #
+SCOPE_READ = "read"
+SCOPE_READWRITE = "readwrite"
+_SCOPES = (SCOPE_READ, SCOPE_READWRITE)
+
+# Stable names for the env-seeded bootstrap tokens so re-seeding updates in place.
+_BOOTSTRAP_RW_NAME = "bootstrap"
+_BOOTSTRAP_RO_NAME = "bootstrap-readonly"
+
+API_TOKENS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS api_tokens (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    name         TEXT NOT NULL UNIQUE,
+    token_hash   TEXT NOT NULL,              -- argon2id hash; never the plaintext
+    scope        TEXT NOT NULL,              -- 'read' | 'readwrite'
+    is_active    INTEGER NOT NULL DEFAULT 1,
+    created_at   TEXT NOT NULL,
+    last_used_at TEXT
+);
+"""
+
+
+def _normalize_scope(scope):
+    scope = (scope or "").strip().lower()
+    return scope if scope in _SCOPES else None
+
+
+def ensure_bootstrap_tokens(db):
+    """Seed/refresh the env-provided bootstrap tokens. The environment is the
+    source of truth for these rows: a rotated value updates the stored hash and
+    reactivates the row, so they always reflect the current env. To retire a
+    bootstrap token, unset its variable (then it is deactivated on next start).
+    DB-created tokens are never touched here, so their revocation sticks."""
+    specs = [
+        (_BOOTSTRAP_RW_NAME, SCOPE_READWRITE, api_token_bootstrap()),
+        (_BOOTSTRAP_RO_NAME, SCOPE_READ, api_token_bootstrap_readonly()),
+    ]
+    for name, scope, secret in specs:
+        row = db.execute("SELECT * FROM api_tokens WHERE name=?", (name,)).fetchone()
+        secret = (secret or "").strip()
+        if not secret:
+            # Variable unset: deactivate any previously-seeded row (fail closed).
+            if row is not None and row["is_active"]:
+                db.execute("UPDATE api_tokens SET is_active=0 WHERE id=?", (row["id"],))
+            continue
+        if row is None:
+            db.execute(
+                "INSERT INTO api_tokens (name, token_hash, scope, is_active, created_at) "
+                "VALUES (?, ?, ?, 1, ?)",
+                (name, hash_password(secret), scope, _now_iso()),
+            )
+            log.info("seeded bootstrap API token '%s' (scope=%s)", name, scope)
+        elif (not row["is_active"] or row["scope"] != scope
+              or not verify_password(secret, row["token_hash"])):
+            db.execute(
+                "UPDATE api_tokens SET token_hash=?, scope=?, is_active=1 WHERE id=?",
+                (hash_password(secret), scope, row["id"]),
+            )
+            log.info("refreshed bootstrap API token '%s' (scope=%s)", name, scope)
+    db.commit()
+
+
+def create_api_token(db, name, scope, *, token=None):
+    """Create an active token row and return (id, plaintext). The plaintext is
+    generated (or caller-supplied) here and returned to the caller ONCE; only its
+    hash is persisted."""
+    scope = _normalize_scope(scope) or SCOPE_READ
+    token = token or ("ocspm_" + secrets.token_urlsafe(32))
+    cur = db.execute(
+        "INSERT INTO api_tokens (name, token_hash, scope, is_active, created_at) "
+        "VALUES (?, ?, ?, 1, ?)",
+        (name, hash_password(token), scope, _now_iso()),
+    )
+    db.commit()
+    return cur.lastrowid, token
+
+
+def revoke_api_token(db, token_id):
+    """Deactivate a token by id. Returns True if a row was affected."""
+    cur = db.execute("UPDATE api_tokens SET is_active=0 WHERE id=? AND is_active=1", (token_id,))
+    db.commit()
+    return cur.rowcount > 0
+
+
+def _bearer_token():
+    """The presented bearer credential, or None if no bearer header is sent."""
+    header = request.headers.get("Authorization", "")
+    scheme, _, value = header.partition(" ")
+    if scheme.strip().lower() != "bearer":
+        return None
+    value = value.strip()
+    return value or None
+
+
+def authenticate_token():
+    """Validate the presented bearer token against the active tokens and return
+    its scope, or None if there is no valid token. Comparison is argon2id verify
+    (constant-time per candidate). On success the row's last_used_at is touched.
+
+    Returns None both when no bearer header is present and when the presented
+    value matches no active token — the caller distinguishes those cases via
+    ``_bearer_token()``."""
+    token = _bearer_token()
+    if not token:
+        return None
+    db = _get_db()
+    rows = db.execute(
+        "SELECT id, scope, token_hash FROM api_tokens WHERE is_active=1"
+    ).fetchall()
+    for row in rows:
+        if verify_password(token, row["token_hash"]):
+            db.execute("UPDATE api_tokens SET last_used_at=? WHERE id=?", (_now_iso(), row["id"]))
+            db.commit()
+            return row["scope"]
+    return None
 
 
 # --------------------------------------------------------------------------- #
@@ -498,8 +639,10 @@ def init_app(app, *, get_db, raw_db, now_iso):
 
     with closing(raw_db()) as db:
         db.executescript(USERS_SCHEMA)
+        db.executescript(API_TOKENS_SCHEMA)
         db.commit()
         ensure_bootstrap_admin(db)
+        ensure_bootstrap_tokens(db)
 
     _register_routes(app)
     log.info(
@@ -524,6 +667,19 @@ def _register_routes(app):
         path = request.path
         if path in _PUBLIC_PATHS or path.startswith("/static/"):
             return None
+        # API bearer token, as an ALTERNATIVE to a session. A bearer header is
+        # treated as a token-auth attempt: it must validate or the request is
+        # rejected (401) — it never silently falls through to the session gate.
+        if _bearer_token() is not None:
+            scope = authenticate_token()
+            if scope is None:
+                return jsonify({"message": "Invalid or revoked API token."}), 401
+            g.api_scope = scope
+            # A read-only token may not use mutating methods.
+            if request.method in ("POST", "PUT", "DELETE", "PATCH") and scope != SCOPE_READWRITE:
+                return jsonify({"message": "This API token is read-only."}), 403
+            return None
+        # Otherwise require a session user.
         user = current_user()
         if user is None:
             if path.startswith("/api/"):
@@ -586,6 +742,70 @@ def _register_routes(app):
     @app.route("/api/auth/logout", methods=["POST"])
     def auth_logout():
         flask_session.clear()
+        return ("", 204)
+
+    # ---- API token management (admin session only) ------------------------
+    # These are deliberately gated on an admin *session*, not a token, so a
+    # leaked token can never mint or inspect other tokens (current_user() is
+    # None for a bearer-authenticated request).
+    def _require_admin_session():
+        u = current_user()
+        if u is None:
+            return jsonify({"message": "Authentication required."}), 401
+        if not u["is_admin"]:
+            return jsonify({"message": "Administrator privileges required."}), 403
+        return None
+
+    def _token_public(row):
+        return {
+            "id": row["id"],
+            "name": row["name"],
+            "scope": row["scope"],
+            "is_active": bool(row["is_active"]),
+            "created_at": row["created_at"],
+            "last_used_at": row["last_used_at"],
+        }
+
+    @app.route("/api/auth/tokens", methods=["GET"])
+    def list_tokens():
+        denied = _require_admin_session()
+        if denied:
+            return denied
+        db = _get_db()
+        rows = db.execute(
+            "SELECT * FROM api_tokens ORDER BY id"
+        ).fetchall()
+        return jsonify({"tokens": [_token_public(r) for r in rows]})
+
+    @app.route("/api/auth/tokens", methods=["POST"])
+    def create_token():
+        denied = _require_admin_session()
+        if denied:
+            return denied
+        data = request.get_json(silent=True) or {}
+        name = (data.get("name") or "").strip()
+        if not name:
+            return jsonify({"message": "A token name is required."}), 400
+        scope = _normalize_scope(data.get("scope"))
+        if scope is None:
+            return jsonify({"message": "scope must be 'read' or 'readwrite'."}), 400
+        db = _get_db()
+        if db.execute("SELECT 1 FROM api_tokens WHERE name=?", (name,)).fetchone():
+            return jsonify({"message": "A token with that name already exists."}), 409
+        token_id, plaintext = create_api_token(db, name, scope)
+        log.info("created API token id=%s name=%r scope=%s", token_id, name, scope)
+        # The plaintext is returned exactly once; it is never stored or logged.
+        return jsonify({"id": token_id, "name": name, "scope": scope, "token": plaintext}), 201
+
+    @app.route("/api/auth/tokens/<int:token_id>", methods=["DELETE"])
+    def delete_token(token_id):
+        denied = _require_admin_session()
+        if denied:
+            return denied
+        db = _get_db()
+        if not revoke_api_token(db, token_id):
+            return jsonify({"message": "No such active token."}), 404
+        log.info("revoked API token id=%s", token_id)
         return ("", 204)
 
     # ---- local username/password ------------------------------------------

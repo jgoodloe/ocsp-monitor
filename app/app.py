@@ -1695,7 +1695,13 @@ def _guard_requests():
     if not request.path.startswith("/api/"):
         return None
 
-    if not request.headers.get("X-Requested-With"):
+    # The X-Requested-With check is a CSRF defence for cookie (session) auth:
+    # a cross-site form post can't set a custom header without a CORS preflight.
+    # It does not apply to `Authorization: Bearer` API tokens, which browsers
+    # never attach automatically — requiring it there would only make the token
+    # API (the whole point of non-interactive access) needlessly awkward.
+    _bearer = request.headers.get("Authorization", "").split(" ", 1)[0].strip().lower() == "bearer"
+    if not _bearer and not request.headers.get("X-Requested-With"):
         return jsonify({"message": "Missing X-Requested-With header."}), 403
 
     if request.method in ("POST", "PUT", "PATCH") and request.get_data():

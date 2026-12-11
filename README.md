@@ -126,6 +126,13 @@ to start unless auth is configured, or you explicitly opt into open mode with
 `OCSPMON_ALLOW_OPEN_MODE=true`. There are no roles: any authenticated user has
 full access (you can optionally restrict SSO sign-in to specific IdP groups).
 
+For **non-interactive** access (cron/CI scripts), the API also accepts scoped,
+hashed **API tokens** via `Authorization: Bearer <token>` as an alternative to a
+session: a `read` token covers GET endpoints and reports, a `readwrite` token
+covers everything. Seed them with `OCSPMON_API_TOKEN` / `OCSPMON_API_TOKEN_READONLY`
+or mint and revoke them at runtime from the admin-only `/api/auth/tokens`
+endpoints. See **[docs/AUTH.md](docs/AUTH.md)**.
+
 See **[docs/AUTH.md](docs/AUTH.md)** for the full guide — the authentik setup
 checklist, the exact redirect URI, every `OCSPMON_*` variable, and first-admin
 bootstrap. The `OCSPMON_*` variables are also listed in `.env.example` and wired
@@ -457,6 +464,33 @@ while other query params are preserved — so it works however it was pasted.
 
 State-changing requests (`POST`/`PUT`/`DELETE`) must include an
 `X-Requested-With` header and a JSON body, and are rate-limited per client IP.
+The `X-Requested-With` header is a CSRF defence for cookie (session) auth only —
+it is not required on requests authenticated with an `Authorization: Bearer` API
+token (browsers never attach that header automatically), so token clients can
+script mutations without it. Rate limits still apply.
+
+### API tokens
+
+Scripts can authenticate without a session using a scoped bearer token:
+
+```bash
+curl -H "Authorization: Bearer $OCSPMON_API_TOKEN" https://host/api/responders
+```
+
+A `read` token may call any `GET` endpoint (including the report endpoints); a
+mutating method (`POST`/`PUT`/`DELETE`) returns `403`. A `readwrite` token has
+full access. Tokens are stored only as argon2id hashes and are never logged.
+Seed them from the environment (`OCSPMON_API_TOKEN` read-write,
+`OCSPMON_API_TOKEN_READONLY` read-only), or manage them at runtime as an admin:
+
+| Method | Path | Purpose |
+|---|---|---|
+| GET | `/api/auth/tokens` | List tokens (metadata only; secrets never returned). |
+| POST | `/api/auth/tokens` | Create a token (`{name, scope}`); the plaintext is returned **once**. |
+| DELETE | `/api/auth/tokens/{id}` | Revoke a token. |
+
+The management endpoints require an **admin session** (a bearer token cannot
+manage tokens). An invalid or revoked token is rejected with `401`.
 
 ## Metrics
 

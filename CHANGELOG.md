@@ -57,6 +57,17 @@ entries under **Unreleased** into a dated version section.
   **Behaviour change:** this replaces the previously documented "no roles — any
   authenticated user has full access" model; OIDC users are now viewers until
   added to an admin group. See `docs/AUTH.md`.
+- Add scoped, hashed **API tokens** for non-interactive access (cron/CI).
+  Presented as `Authorization: Bearer <token>` and validated in the auth gate as
+  an alternative to a session. Two scopes: `read` (GET endpoints + reports;
+  mutating methods get `403`) and `readwrite` (full access). Tokens are stored
+  only as argon2id hashes (never plaintext, never logged) and compared with a
+  constant-time verify. Seed via `OCSPMON_API_TOKEN` (read-write) /
+  `OCSPMON_API_TOKEN_READONLY` (read-only), and/or manage at runtime through the
+  admin-only `GET/POST /api/auth/tokens` and `DELETE /api/auth/tokens/<id>`
+  (revoke) endpoints. Fail-closed: with no token configured, token auth is inert
+  and any bearer value is rejected; an invalid or revoked token is `401`.
+  Rate limiting and the per-IP guards still apply. See `docs/AUTH.md`.
 
 ## v1.2.0 - 2026-12-11
 

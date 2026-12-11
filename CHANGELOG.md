@@ -6,6 +6,8 @@ entries under **Unreleased** into a dated version section.
 
 ## Unreleased
 
+## v1.3.1 - 2026-12-11
+
 - Document how to reach the machine-facing APIs (Prometheus `/metrics`, the
   bearer-token JSON API, and the public `/api/status` probe) when the app is
   deployed behind an edge forward-auth proxy such as an authentik outpost, which

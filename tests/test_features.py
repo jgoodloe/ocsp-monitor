@@ -170,3 +170,82 @@ def test_history_put_requires_a_field(m):
     db.close()
     r = client.put(f"/api/history/{hid}", json={}, headers=_csrf())
     assert r.status_code == 400
+
+
+# --------------------------------------------------------------------------- #
+# Issue 39: persistent per-check response-time time series
+# --------------------------------------------------------------------------- #
+def _insert_sample(m, rid, response_ms, status, ts):
+    db = m.raw_db()
+    db.execute(
+        "INSERT INTO samples (responder_id, ts, response_ms, status) VALUES (?,?,?,?)",
+        (rid, ts, response_ms, status),
+    )
+    db.commit()
+    db.close()
+
+
+def test_check_records_a_sample(m):
+    client = m.app.test_client()
+    rid = _make_responder(client)
+    # A manual check persists a response-time sample. (The fake PEM fails to load
+    # so the status is Error, but a sample is recorded for every check.)
+    r = client.post(f"/api/responders/{rid}/check", headers=_csrf())
+    assert r.status_code == 200
+    db = m.raw_db()
+    rows = db.execute(
+        "SELECT response_ms, status FROM samples WHERE responder_id=?", (rid,)
+    ).fetchall()
+    db.close()
+    assert len(rows) >= 1
+
+
+def test_response_times_windowed_query(m):
+    client = m.app.test_client()
+    rid = _make_responder(client)
+    now = datetime.now(timezone.utc)
+    # One sample older than the default 30-day window, two inside it.
+    _insert_sample(m, rid, 111, "Valid", (now - timedelta(days=40)).isoformat())
+    _insert_sample(m, rid, 222, "Valid", (now - timedelta(hours=2)).isoformat())
+    _insert_sample(m, rid, 333, "Error", (now - timedelta(hours=1)).isoformat())
+
+    # Default window (last 30 days) excludes the 40-day-old sample; results are
+    # oldest-first.
+    body = client.get(f"/api/responders/{rid}/response-times").get_json()
+    got = [s["response_ms"] for s in body["samples"]]
+    assert 111 not in got
+    assert got == [222, 333]
+    assert body["samples"][-1]["status"] == "Error"
+
+    # An explicit from/to brackets only the first inside sample.
+    frm = (now - timedelta(hours=3)).isoformat()
+    to = (now - timedelta(minutes=90)).isoformat()
+    body2 = client.get(
+        f"/api/responders/{rid}/response-times?from={frm}&to={to}"
+    ).get_json()
+    assert [s["response_ms"] for s in body2["samples"]] == [222]
+
+
+def test_response_times_unknown_responder_404(m):
+    client = m.app.test_client()
+    r = client.get("/api/responders/999999/response-times")
+    assert r.status_code == 404
+
+
+def test_sample_pruning_caps_rows(m):
+    client = m.app.test_client()
+    rid = _make_responder(client)
+    now = datetime.now(timezone.utc)
+    # Ten samples, response_ms 0..9 oldest..newest.
+    for i in range(10):
+        _insert_sample(m, rid, i, "Valid",
+                       (now - timedelta(minutes=10 - i)).isoformat())
+    db = m.raw_db()
+    m._prune_samples(db, rid, 5)
+    db.commit()
+    kept = [r["response_ms"] for r in db.execute(
+        "SELECT response_ms FROM samples WHERE responder_id=? ORDER BY ts ASC",
+        (rid,)).fetchall()]
+    db.close()
+    # Only the five most recent samples survive.
+    assert kept == [5, 6, 7, 8, 9]

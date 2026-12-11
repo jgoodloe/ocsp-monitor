@@ -810,7 +810,7 @@ def run_ocsp_check(cert_pem, issuer_pem, ocsp_uri, enabled_tests=None,
     sent_nonce = None
     try:
         # OCSP CertID hash algorithm is mandated by RFC 6960; not a security/integrity primitive.
-        builder = OCSPRequestBuilder().add_certificate(cert, issuer, hashes.SHA1())  # nosec B303
+        builder = OCSPRequestBuilder().add_certificate(cert, issuer, hashes.SHA1())  # nosemgrep # nosec B303
         if "nonce" in enabled_set:
             sent_nonce = os.urandom(16)
             builder = builder.add_extension(x509.OCSPNonce(sent_nonce), critical=False)
@@ -1946,4 +1946,4 @@ if URL_PREFIX:
 
 if __name__ == "__main__":
     # Dev server only; production serves via gunicorn (see Dockerfile/entrypoint).
-    app.run(host="0.0.0.0", port=PORT)  # nosec B104
+    app.run(host="0.0.0.0", port=PORT)  # nosemgrep # nosec B104

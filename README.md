@@ -280,6 +280,36 @@ frontend handling your hostname, and forward the standard `X-Forwarded-*`
 headers (HAProxy does `X-Forwarded-For` by default). Use root deployment
 (`URL_PREFIX` empty) for the least friction.
 
+### Edge auth proxies (SSO / forward-auth) and the machine APIs
+
+If you front the app with an **edge forward-auth proxy** — an authentik proxy
+outpost, nginx `auth_request`, Traefik `forwardAuth` — be aware that by default
+it intercepts **every** route and bounces anything without an interactive SSO
+session to the login page. That breaks the machine-facing endpoints: a
+Prometheus scraper on `/metrics`, a script using an [API token](docs/AUTH.md#api-tokens-non-interactive-access),
+or an uptime monitor on `/api/status` all get a `302` to your IdP instead of a
+response.
+
+Those endpoints already authenticate **themselves** in the app (metrics token;
+session-or-bearer on the API; `/api/status` is minimal and public), so the fix
+is to let the proxy pass them through unauthenticated at the edge and rely on
+the app's own guard. Exempt:
+
+```
+/metrics        # requires OCSPMON_METRICS_TOKEN — set it before exempting
+/api/status     # minimal public health info, safe to expose
+/api/           # token/session enforced by the app itself
+```
+
+**Set `OCSPMON_METRICS_TOKEN` and use API tokens before exempting these paths** —
+once a path skips the edge, the app's own credential is the only thing guarding
+it (and `/metrics` with no token configured fail-closes to `401` under auth).
+
+Full, copy-pasteable config for authentik, nginx and Traefik, plus a
+verification checklist, is in **[docs/deploy/edge-auth.md](docs/deploy/edge-auth.md)**.
+For a single app with its own auth, the simplest option is to not run edge
+forward-auth on it at all and let the app authenticate everything.
+
 ## How a check works
 
 For each enabled responder whose `next_run` is due, the app:

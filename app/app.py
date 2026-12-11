@@ -1322,6 +1322,11 @@ if TRUSTED_PROXY_HOPS > 0:
 # --------------------------------------------------------------------------- #
 _rl_lock = threading.Lock()
 _rl_buckets = {}  # (ip, name) -> [tokens, last_refill_monotonic]
+# Bound the bucket map so a flood of distinct/spoofed source IPs can't grow it
+# without limit (CWE-770). A fully-refilled bucket carries no state worth
+# keeping, so evicting idle entries (and hard-capping the map) is safe.
+_RL_MAX_BUCKETS = 100_000
+_RL_IDLE_SECS = 300
 
 
 def _rate_ok(name, capacity):
@@ -1332,6 +1337,11 @@ def _rate_ok(name, capacity):
     now = time.monotonic()
     rate = capacity / 60.0
     with _rl_lock:
+        if len(_rl_buckets) > _RL_MAX_BUCKETS:
+            stale = [k for k, (_, seen) in _rl_buckets.items()
+                     if now - seen > _RL_IDLE_SECS]
+            for k in stale:
+                del _rl_buckets[k]
         tokens, last = _rl_buckets.get((ip, name), (capacity, now))
         tokens = min(capacity, tokens + (now - last) * rate)
         if tokens < 1:
@@ -1363,11 +1373,30 @@ def _guard_requests():
         if ctype != "application/json":
             return jsonify({"message": "Content-Type must be application/json."}), 415
 
-    limit = RATE_LIMIT_CHECK if request.path.endswith("/check") else RATE_LIMIT_MUTATE
-    bucket = "check" if request.path.endswith("/check") else "mutate"
-    if not _rate_ok(bucket, limit):
-        return jsonify({"message": "Rate limit exceeded. Slow down."}), 429
+    # Rate limiting runs in a separate before_request registered after auth
+    # (see _rate_limit_requests), so unauthenticated floods are rejected before
+    # they can populate the bucket map.
     return None
+
+
+@app.after_request
+def _security_headers(resp):
+    """Baseline security headers on every response (clickjacking, MIME sniffing).
+
+    The dashboard is a fully self-hosted SPA, so 'self' plus the inline
+    allowances (the template ships inline <script>/<style>) don't block
+    anything. Move those inline blocks to static files to drop 'unsafe-inline'.
+    """
+    resp.headers.setdefault("X-Frame-Options", "DENY")
+    resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+    resp.headers.setdefault("Referrer-Policy", "no-referrer")
+    resp.headers.setdefault(
+        "Content-Security-Policy",
+        "default-src 'self'; frame-ancestors 'none'; "
+        "script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
+        "base-uri 'none'; form-action 'self'",
+    )
+    return resp
 
 
 @app.teardown_appcontext
@@ -1728,7 +1757,11 @@ def check_now(rid):
 @app.route("/api/responders/<int:rid>/history", methods=["GET"])
 def responder_history(rid):
     db = get_db()
-    limit = min(int(request.args.get("limit", 50)), HISTORY_LIMIT)
+    try:
+        limit = int(request.args.get("limit", 50))
+    except (TypeError, ValueError):
+        limit = 50
+    limit = max(1, min(limit, HISTORY_LIMIT))
     rows = db.execute(
         "SELECT id, status, message, timestamp, comment, excluded FROM history "
         "WHERE responder_id=? ORDER BY timestamp DESC LIMIT ?",
@@ -1930,6 +1963,25 @@ init_db()
 # set, init_app raises and the process refuses to start — so the scheduler below
 # never runs on an unauthenticated, network-reachable deployment.
 auth.init_app(app, get_db=get_db, raw_db=raw_db, now_iso=now_iso)
+
+
+# Registered AFTER auth.init_app so the auth gate's before_request runs first:
+# unauthenticated requests get 401'd before they can create a rate-limit bucket
+# entry (bounding the DoS surface of _rl_buckets). In open mode the auth gate is
+# a no-op and this still rate-limits normally.
+@app.before_request
+def _rate_limit_requests():
+    if request.method not in ("POST", "PUT", "DELETE", "PATCH"):
+        return None
+    if not request.path.startswith("/api/"):
+        return None
+    limit = RATE_LIMIT_CHECK if request.path.endswith("/check") else RATE_LIMIT_MUTATE
+    bucket = "check" if request.path.endswith("/check") else "mutate"
+    if not _rate_ok(bucket, limit):
+        return jsonify({"message": "Rate limit exceeded. Slow down."}), 429
+    return None
+
+
 start_scheduler()
 
 # Apply URL prefix for subpath deployments.

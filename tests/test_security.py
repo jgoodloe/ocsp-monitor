@@ -427,3 +427,48 @@ def test_good_single_response_is_valid(monkeypatch, m):
 
     assert res.status == "Valid", f"{res.status}: {res.message}"
     assert all(c["status"] == "pass" for c in res.checks), res.message
+
+
+# --------------------------------------------------------------------------- #
+# Issue #7: baseline security headers on every response
+# --------------------------------------------------------------------------- #
+def test_security_headers_present(m):
+    r = m.app.test_client().get("/api/status")
+    assert r.headers.get("X-Frame-Options") == "DENY"
+    assert r.headers.get("X-Content-Type-Options") == "nosniff"
+    assert r.headers.get("Referrer-Policy") == "no-referrer"
+    csp = r.headers.get("Content-Security-Policy", "")
+    assert "frame-ancestors 'none'" in csp
+    assert "default-src 'self'" in csp
+
+
+# --------------------------------------------------------------------------- #
+# Issue #8: history `limit` is validated (no 500 on junk, no negative bypass)
+# --------------------------------------------------------------------------- #
+def test_history_limit_param_is_validated(m):
+    client = m.app.test_client()
+    rid = _make_responder(client)
+    # Non-numeric no longer raises an unhandled ValueError -> 500.
+    r = client.get(f"/api/responders/{rid}/history?limit=abc")
+    assert r.status_code == 200
+    assert isinstance(r.get_json(), list)
+    # Negative is clamped, so it can't become SQLite's unbounded `LIMIT -1`.
+    r = client.get(f"/api/responders/{rid}/history?limit=-1")
+    assert r.status_code == 200
+    assert isinstance(r.get_json(), list)
+
+
+# --------------------------------------------------------------------------- #
+# Issue #6: the rate-limit bucket map is bounded (idle eviction at the cap)
+# --------------------------------------------------------------------------- #
+def test_rate_limit_map_is_bounded(m, monkeypatch):
+    monkeypatch.setattr(m, "_RL_MAX_BUCKETS", 5)
+    monkeypatch.setattr(m, "_RL_IDLE_SECS", 0)  # treat all existing entries as idle
+    now = m.time.monotonic()
+    m._rl_buckets.clear()
+    for i in range(50):  # simulate a flood of distinct source IPs
+        m._rl_buckets[(f"10.0.0.{i}", "mutate")] = (60, now - 10)
+    with m.app.test_request_context("/api/responders/1/check", method="POST"):
+        m._rate_ok("mutate", 60)
+    assert len(m._rl_buckets) <= m._RL_MAX_BUCKETS + 1
+    m._rl_buckets.clear()

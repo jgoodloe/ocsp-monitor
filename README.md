@@ -101,6 +101,17 @@ several certs from the same CA).
 | `RATE_LIMIT_MUTATE` | `60` | Per-IP create/update/delete/settings requests per minute (0 = off). |
 | `RATE_LIMIT_CHECK` | `20` | Per-IP on-demand check requests per minute (0 = off). |
 | `OCSPMON_CERT_EXPIRY_WARN_DAYS` | `0` | Seeds the global default lead time (days) for the **Subject-cert expiry** test. `0` keeps that test lenient (always passes) until a lead time is set in Settings or per responder. |
+| `OCSPMON_ALERT_FAILURE_THRESHOLD` | `3` | Consecutive failing checks before a "down" notification fires (flap suppression). Minimum `1`. |
+| `OCSPMON_WEBHOOK_URL` | *(empty)* | Generic webhook endpoint; a JSON transition payload is POSTed here. Egress-checked and masked in logs (may carry a token). Empty = off. |
+| `OCSPMON_SMTP_HOST` | *(empty)* | SMTP server for email notifications. Email sink is off unless host, `_FROM` and `_TO` are all set. |
+| `OCSPMON_SMTP_PORT` | `587` | SMTP server port. |
+| `OCSPMON_SMTP_FROM` | *(empty)* | Envelope/From address for notification emails. |
+| `OCSPMON_SMTP_TO` | *(empty)* | Comma-separated recipient addresses. |
+| `OCSPMON_SMTP_USERNAME` | *(empty)* | Optional SMTP auth username. |
+| `OCSPMON_SMTP_PASSWORD` | *(empty)* | Optional SMTP auth password. Read from env only; never logged or returned by the API. |
+| `OCSPMON_SMTP_USE_TLS` | `true` | Use STARTTLS on the connection. |
+| `OCSPMON_SMTP_USE_SSL` | `false` | Use implicit TLS (SMTPS). Mutually exclusive with STARTTLS. |
+| `OCSPMON_SMTP_TIMEOUT` | `10` | Per-connection SMTP timeout (seconds). |
 
 Authentication adds its own `OCSPMON_*` variables (session secret, local admin,
 OIDC/SSO). They are documented in **[docs/AUTH.md](docs/AUTH.md)** and
@@ -156,6 +167,50 @@ fetches the app makes.
 - **Direct exposure.** `docker-compose.yml` binds to `127.0.0.1`. If you expose
   the container directly, set `TRUSTED_PROXY_HOPS=0` so clients can't spoof
   `X-Forwarded-*` headers.
+
+## Notifications
+
+Besides the passive Uptime Kuma push, the monitor can send **email** and/or
+**generic webhook** notifications. They are configured purely via `OCSPMON_*`
+environment variables (see the table above) and are a **safe no-op until
+configured** — leave them unset and nothing fires.
+
+Key behaviours:
+
+- **Transitions, not every check.** Alerts fire when a responder's health
+  _changes_ — into a sustained failure, or back to healthy — computed from the
+  status it had before each check vs after. A steady state is silent.
+- **Flap suppression.** A "down" alert is raised only after
+  `OCSPMON_ALERT_FAILURE_THRESHOLD` (default `3`) *consecutive* failing checks,
+  and recovery is announced **exactly once**. A short blip shorter than the
+  threshold that then recovers produces no noise at all. (A failing check is any
+  status that isn't `Valid`: `Revoked`, `Unknown`, or `Error`.)
+- **Webhook.** When `OCSPMON_WEBHOOK_URL` is set, a JSON body is `POST`ed on each
+  transition:
+
+  ```json
+  {
+    "responder": "my-responder",
+    "event": "down",
+    "status": "Error",
+    "previous_status": "Valid",
+    "message": "responder unreachable",
+    "timestamp": "2026-12-11T10:00:00Z"
+  }
+  ```
+
+  `event` is `"down"` or `"recovery"`. The webhook URL is treated as
+  secret-bearing: it goes through the same SSRF egress policy as the Kuma push
+  URL (scheme check, private/loopback/metadata block, DNS-rebinding pin, no
+  redirects) and is only ever logged **masked**.
+- **Email (SMTP).** When `OCSPMON_SMTP_HOST`, `OCSPMON_SMTP_FROM` and
+  `OCSPMON_SMTP_TO` are all set, a plain-text email is sent per transition using
+  the Python standard library (`smtplib` — no extra dependency). STARTTLS is on
+  by default (`OCSPMON_SMTP_USE_TLS`); set `OCSPMON_SMTP_USE_SSL=true` for
+  implicit TLS. Credentials come from the environment only and are never logged.
+
+Each sink is isolated: a misconfigured or unreachable webhook/SMTP server is
+logged and swallowed — it never breaks a check or blocks the other sink.
 
 ## Reverse proxy
 

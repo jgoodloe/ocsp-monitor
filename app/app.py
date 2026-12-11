@@ -2191,25 +2191,37 @@ def list_maintenance():
     return jsonify([dict(r) for r in rows])
 
 
-@app.route("/api/maintenance", methods=["POST"])
-def create_maintenance():
-    data = request.get_json(silent=True) or {}
+def _create_maintenance_window(db, data):
+    """Insert one maintenance window (no commit; caller commits).
+
+    Returns (row, None) on success or (None, error_message) on a validation
+    failure, so both the REST endpoint and the bulk importer can reuse it.
+    """
     s, e = _parse_ts(data.get("start")), _parse_ts(data.get("end"))
     if not s or not e or e <= s:
-        return jsonify({"message": "Valid 'start' and 'end' (end after start) are required."}), 400
-    db = get_db()
+        return None, "Valid 'start' and 'end' (end after start) are required."
     rid = data.get("responder_id")
     rid = int(rid) if (rid not in (None, "") and str(rid).isdigit()) else None
     if rid is not None and not db.execute(
             "SELECT 1 FROM responders WHERE id=?", (rid,)).fetchone():
-        return jsonify({"message": "Unknown responder_id."}), 400
+        return None, "Unknown responder_id."
     cur = db.execute(
         "INSERT INTO maintenance_windows (responder_id, start_ts, end_ts, comment, created_at) "
         "VALUES (?,?,?,?,?)",
         (rid, s.isoformat(), e.isoformat(), (data.get("comment") or "").strip(), now_iso()),
     )
-    db.commit()
     row = db.execute("SELECT * FROM maintenance_windows WHERE id=?", (cur.lastrowid,)).fetchone()
+    return row, None
+
+
+@app.route("/api/maintenance", methods=["POST"])
+def create_maintenance():
+    data = request.get_json(silent=True) or {}
+    db = get_db()
+    row, err = _create_maintenance_window(db, data)
+    if err:
+        return jsonify({"message": err}), 400
+    db.commit()
     return jsonify(dict(row)), 201
 
 
@@ -2300,11 +2312,13 @@ def get_settings():
     return jsonify(out)
 
 
-@app.route("/api/settings", methods=["PUT"])
-def put_settings():
-    data = request.get_json(silent=True) or {}
-    db = get_db()
-    # Only known settings keys may be written (no arbitrary key injection).
+def _apply_settings(db, data):
+    """Write known settings keys from `data` (no commit; caller commits).
+
+    Only keys in DEFAULT_SETTINGS are honoured (no arbitrary key injection);
+    unknown keys are ignored. Returns the list of keys actually written.
+    """
+    written = []
     for k, v in data.items():
         if k not in DEFAULT_SETTINGS:
             continue
@@ -2326,8 +2340,328 @@ def put_settings():
             "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
             (k, sv),
         )
+        written.append(k)
+    return written
+
+
+@app.route("/api/settings", methods=["PUT"])
+def put_settings():
+    data = request.get_json(silent=True) or {}
+    db = get_db()
+    _apply_settings(db, data)
     db.commit()
     return get_settings()
+
+
+# ---- Bulk import / export (config backup) ---- #
+# Bump when the on-disk export shape changes incompatibly. Import tolerates any
+# schema it recognises (currently only this one); unknown future schemas are
+# rejected so a newer dump isn't silently half-applied to an older app.
+EXPORT_SCHEMA = 1
+
+
+def _is_masked_kuma(value):
+    """True if `value` is a masked push-URL placeholder rather than a real URL.
+
+    Exports mask the token-bearing Uptime Kuma push URL (see `_mask_secret_url`),
+    so an import must not treat that placeholder as a real URL and overwrite the
+    stored secret with it.
+    """
+    return bool(value) and "•" in value
+
+
+def _export_payload(db):
+    """Assemble the full config export: responders (with PEMs), settings, windows.
+
+    The Uptime Kuma push URL carries a secret token and is ALWAYS masked here
+    (via `responder_to_dict`, the same masking every GET uses), so the raw token
+    never leaves the box in an export. Everything else round-trips through
+    `/api/import`; the push URL must be re-entered after import (or left as-is on
+    an in-place re-import, which preserves the stored value).
+    """
+    responders = [
+        responder_to_dict(r, include_pem=True)
+        for r in db.execute("SELECT * FROM responders ORDER BY cert_alias").fetchall()
+    ]
+    alias_by_id = {
+        r["id"]: r["cert_alias"]
+        for r in db.execute("SELECT id, cert_alias FROM responders").fetchall()
+    }
+    # Maintenance windows reference responders by id, which is DB-local; export
+    # the owning responder's cert_alias instead so windows can be re-attached
+    # after an import into a fresh database (NULL alias = applies to all).
+    maintenance = [
+        {
+            "responder_cert_alias": alias_by_id.get(r["responder_id"]),
+            "start": r["start_ts"],
+            "end": r["end_ts"],
+            "comment": r["comment"],
+        }
+        for r in db.execute(
+            "SELECT responder_id, start_ts, end_ts, comment "
+            "FROM maintenance_windows ORDER BY start_ts"
+        ).fetchall()
+    ]
+    return {
+        "schema": EXPORT_SCHEMA,
+        "app_version": __version__,
+        "exported_at": now_iso(),
+        "responders": responders,
+        "settings": get_settings().get_json(),
+        "maintenance": maintenance,
+    }
+
+
+def _match_existing_responder(db, data):
+    """Find the responder an import row updates: explicit `id`, else `cert_alias`.
+
+    An explicit, existing `id` wins. Otherwise the first responder sharing the
+    row's `cert_alias` is updated (cert_alias is not unique in the schema). No
+    match -> the row is a create.
+    """
+    rid = data.get("id")
+    if rid not in (None, "") and str(rid).isdigit():
+        row = db.execute("SELECT * FROM responders WHERE id=?", (int(rid),)).fetchone()
+        if row:
+            return row
+    alias = (data.get("cert_alias") or "").strip()
+    if alias:
+        return db.execute(
+            "SELECT * FROM responders WHERE cert_alias=? ORDER BY id LIMIT 1", (alias,)
+        ).fetchone()
+    return None
+
+
+def _import_responder_row(db, data, existing):
+    """Create or update one responder from a (pre-validated) import row.
+
+    `existing` is the matched responder Row, or None to create. Returns
+    (action, responder_id) where action is "create" or "update". A masked or
+    omitted `uptime_kuma_url` is NOT written: on create it starts empty, on
+    update the stored secret is preserved.
+    """
+    now = now_iso()
+    raw_kuma = data.get("uptime_kuma_url")
+    kuma_provided = ("uptime_kuma_url" in data and raw_kuma is not None
+                     and not _is_masked_kuma(raw_kuma))
+
+    if existing is None:
+        cur = db.execute(
+            """INSERT INTO responders
+               (cert_alias, cert_pem, issuer_pem, ocsp_uri, frequency_min,
+                enabled, uptime_kuma_url, tests, response_time_ms, next_run, status,
+                last_message, created_at, updated_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                data["cert_alias"].strip(),
+                data["cert_pem"].strip(),
+                data["issuer_pem"].strip(),
+                (data.get("ocsp_uri") or "").strip(),
+                int(data.get("frequency_min", 60)),
+                1 if data.get("enabled", True) else 0,
+                normalize_kuma_url(raw_kuma) if kuma_provided else "",
+                _tests_to_db(data.get("tests")),
+                _int_or_none(data.get("response_time_ms")),
+                now,  # schedule an immediate first run
+                "Unknown",
+                "Imported.",
+                now,
+                now,
+            ),
+        )
+        rid = cur.lastrowid
+        add_audit(db, rid, "created")
+        add_audit(db, rid, "enabled" if data.get("enabled", True) else "disabled")
+        return "create", rid
+
+    row = existing
+    enabled = 1 if data.get("enabled", bool(row["enabled"])) else 0
+    fields = {
+        "cert_alias": (data.get("cert_alias") or row["cert_alias"]).strip(),
+        "cert_pem": (data.get("cert_pem") or row["cert_pem"]).strip(),
+        "issuer_pem": (data.get("issuer_pem") or row["issuer_pem"]).strip(),
+        "ocsp_uri": (data.get("ocsp_uri", row["ocsp_uri"]) or "").strip(),
+        "frequency_min": int(data.get("frequency_min", row["frequency_min"])),
+        "enabled": enabled,
+        "uptime_kuma_url": (normalize_kuma_url(raw_kuma)
+                            if kuma_provided else row["uptime_kuma_url"]),
+        "tests": _tests_to_db(data["tests"]) if "tests" in data else row["tests"],
+        "response_time_ms": (_int_or_none(data["response_time_ms"])
+                             if "response_time_ms" in data else row["response_time_ms"]),
+    }
+    next_run = row["next_run"]
+    if fields["cert_pem"] != row["cert_pem"] or fields["issuer_pem"] != row["issuer_pem"]:
+        next_run = now  # re-check immediately if cert material changed
+    db.execute(
+        """UPDATE responders SET cert_alias=?, cert_pem=?, issuer_pem=?, ocsp_uri=?,
+               frequency_min=?, enabled=?, uptime_kuma_url=?, tests=?,
+               response_time_ms=?, next_run=?, updated_at=? WHERE id=?""",
+        (
+            fields["cert_alias"], fields["cert_pem"], fields["issuer_pem"],
+            fields["ocsp_uri"], fields["frequency_min"], fields["enabled"],
+            fields["uptime_kuma_url"], fields["tests"], fields["response_time_ms"],
+            next_run, now, row["id"],
+        ),
+    )
+    if fields["enabled"] != int(bool(row["enabled"])):
+        add_audit(db, row["id"], "enabled" if fields["enabled"] else "disabled")
+    return "update", row["id"]
+
+
+@app.route("/api/export", methods=["GET"])
+def export_config():
+    """Export all responders (PEMs included, push token masked), settings and
+    maintenance windows as a single JSON document for backup / migration."""
+    return jsonify(_export_payload(get_db()))
+
+
+@app.route("/api/import", methods=["POST"])
+def import_config():
+    """Bulk create/update responders (and optionally settings + maintenance).
+
+    Admin-sensitive mutation: behind the auth gate and the shared CSRF-ish
+    `X-Requested-With` + JSON-body guard like every other mutation. Each
+    responder row is validated independently with `_validate_payload`; invalid
+    rows are reported as failures and never written, so one bad row cannot abort
+    the good rows. All valid writes are committed atomically at the very end, so
+    an unexpected mid-write error leaves the database untouched. `dry_run`
+    validates and reports the full plan without writing anything. Rows match
+    existing responders by explicit `id` or `cert_alias` (update), otherwise
+    create; `MAX_RESPONDERS` is enforced against creates.
+    """
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return jsonify({"message": "Request body must be a JSON object."}), 400
+
+    schema = body.get("schema")
+    if schema is not None and schema != EXPORT_SCHEMA:
+        return jsonify({"message": f"Unsupported export schema {schema!r}; "
+                                   f"expected {EXPORT_SCHEMA}."}), 400
+
+    dry_run = bool(body.get("dry_run", False))
+    responders_in = body.get("responders")
+    if responders_in is None:
+        responders_in = []
+    if not isinstance(responders_in, list):
+        return jsonify({"message": "'responders' must be a list."}), 400
+
+    db = get_db()
+    existing_count = db.execute("SELECT COUNT(*) AS n FROM responders").fetchone()["n"]
+    counts = {"create": 0, "update": 0, "skip": 0, "fail": 0}
+
+    # --- Plan (read-only): validate every row, decide create/update/fail. --- #
+    responder_results = []
+    to_apply = []  # (result_dict, row_data, existing_row)
+    projected_new = 0
+    for i, row_data in enumerate(responders_in):
+        res = {"index": i, "cert_alias": None, "id": None, "action": None, "reason": ""}
+        responder_results.append(res)
+        if not isinstance(row_data, dict):
+            res["action"], res["reason"] = "fail", "Row must be a JSON object."
+            counts["fail"] += 1
+            continue
+        res["cert_alias"] = (row_data.get("cert_alias") or "").strip() or None
+        errors = _validate_payload(row_data)
+        if errors:
+            res["action"], res["reason"] = "fail", "; ".join(errors)
+            counts["fail"] += 1
+            continue
+        existing = _match_existing_responder(db, row_data)
+        if existing is None:
+            if MAX_RESPONDERS > 0 and existing_count + projected_new >= MAX_RESPONDERS:
+                res["action"] = "fail"
+                res["reason"] = f"Responder limit ({MAX_RESPONDERS}) reached."
+                counts["fail"] += 1
+                continue
+            res["action"] = "create"
+            projected_new += 1
+        else:
+            res["action"], res["id"] = "update", existing["id"]
+        counts[res["action"]] += 1
+        to_apply.append((res, row_data, existing))
+
+    # --- Plan settings (optional). --- #
+    settings_in = body.get("settings")
+    apply_settings = bool(body.get("apply_settings", True))
+    settings_result = {"action": "skip", "keys": [], "reason": ""}
+    if settings_in is not None and not isinstance(settings_in, dict):
+        settings_result["reason"] = "'settings' must be a JSON object."
+    elif isinstance(settings_in, dict) and apply_settings:
+        settings_result["keys"] = [k for k in settings_in if k in DEFAULT_SETTINGS]
+        settings_result["action"] = "apply"
+    elif isinstance(settings_in, dict) and not apply_settings:
+        settings_result["reason"] = "apply_settings is false."
+
+    # --- Plan maintenance (optional). Dedupe identical windows for re-import. --- #
+    maint_in = body.get("maintenance")
+    apply_maint = bool(body.get("apply_maintenance", True))
+    maint_results = []
+    maint_to_apply = []  # (result_dict, create_payload)
+    if maint_in is not None and not isinstance(maint_in, list):
+        return jsonify({"message": "'maintenance' must be a list."}), 400
+    if isinstance(maint_in, list) and apply_maint:
+        for i, mw in enumerate(maint_in):
+            mr = {"index": i, "action": None, "reason": ""}
+            maint_results.append(mr)
+            if not isinstance(mw, dict):
+                mr["action"], mr["reason"] = "fail", "Row must be a JSON object."
+                continue
+            alias = mw.get("responder_cert_alias")
+            if alias in (None, ""):
+                rid = None
+            else:
+                rrow = db.execute(
+                    "SELECT id FROM responders WHERE cert_alias=? ORDER BY id LIMIT 1",
+                    (alias,),
+                ).fetchone()
+                if not rrow:
+                    mr["action"] = "fail"
+                    mr["reason"] = f"Unknown responder_cert_alias {alias!r}."
+                    continue
+                rid = rrow["id"]
+            s, e = _parse_ts(mw.get("start")), _parse_ts(mw.get("end"))
+            if not s or not e or e <= s:
+                mr["action"] = "fail"
+                mr["reason"] = "Valid 'start' and 'end' (end after start) are required."
+                continue
+            comment = (mw.get("comment") or "").strip()
+            dup = db.execute(
+                "SELECT 1 FROM maintenance_windows WHERE responder_id IS ? "
+                "AND start_ts=? AND end_ts=? AND comment=?",
+                (rid, s.isoformat(), e.isoformat(), comment),
+            ).fetchone()
+            if dup:
+                mr["action"], mr["reason"] = "skip", "Duplicate window."
+                continue
+            mr["action"] = "create"
+            maint_to_apply.append((mr, {"start": mw.get("start"), "end": mw.get("end"),
+                                        "comment": comment, "responder_id": rid}))
+
+    # --- Apply (unless dry_run): one atomic commit; rollback on any error. --- #
+    if not dry_run:
+        try:
+            for res, row_data, existing in to_apply:
+                _, rid = _import_responder_row(db, row_data, existing)
+                res["id"] = rid
+            if settings_result["action"] == "apply":
+                _apply_settings(db, settings_in)
+            for mr, payload in maint_to_apply:
+                _, err = _create_maintenance_window(db, payload)
+                if err:  # should not happen (pre-validated), but stay safe
+                    mr["action"], mr["reason"] = "fail", err
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
+
+    return jsonify({
+        "dry_run": dry_run,
+        "schema": EXPORT_SCHEMA,
+        "counts": counts,
+        "responders": responder_results,
+        "settings": settings_result,
+        "maintenance": maint_results,
+    })
 
 
 # Initialise DB + scheduler at import time (works under gunicorn too).

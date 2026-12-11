@@ -28,6 +28,15 @@ entries under **Unreleased** into a dated version section.
   URL is egress-checked (SSRF policy) and masked in logs, and SMTP credentials
   are read from the environment only and never logged. Adds additive
   `alert_failures` / `alert_active` columns to the `responders` table.
+- Add bulk config export/import & backup (issue #41): `GET /api/export` dumps all
+  responders (PEMs included, Uptime Kuma push token masked), settings and
+  maintenance windows as one JSON document, and `POST /api/import` creates/updates
+  from it. Rows match existing responders by explicit `id` or `cert_alias`; every
+  row is validated independently and reported per-row (`create`/`update`/`skip`/
+  `fail` + reason), invalid rows never abort the good ones, valid writes commit
+  atomically, and `dry_run` validates without writing. Masked push URLs are not
+  written back, so an in-place re-import preserves the stored token. Respects
+  `MAX_RESPONDERS` and the existing auth / `X-Requested-With` / rate-limit guards.
 
 ## v1.2.0 - 2026-12-11
 

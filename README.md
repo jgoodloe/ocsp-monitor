@@ -423,6 +423,8 @@ All endpoints are under `<prefix>/api`:
 | GET | `/api/reports/downtimes` | Flat downtime list across selected monitors. |
 | GET | `/api/tests` | Catalogue of selectable verification tests (`key` + `label`). |
 | GET/PUT | `/api/settings` | Logging settings and the global `default_tests`. |
+| GET | `/api/export` | Export all responders (PEMs included, push token masked), settings and maintenance windows as one JSON document. |
+| POST | `/api/import` | Bulk create/update responders (and optionally settings + maintenance) from an export. Per-row report; supports `dry_run`. |
 
 The report endpoints accept `from`/`to` (ISO 8601), `responder_ids` (CSV; empty
 = all), `down_mode` (`not_valid`|`error_only`), `disabled_mode`
@@ -463,6 +465,39 @@ with:
 ```bash
 docker compose exec ocsp-monitor sh -c "cat /data/ocsp_monitor.db" > backup.db
 ```
+
+### Config export / import
+
+For a portable, human-readable backup of just the configuration (responders,
+settings and maintenance windows — not history), use `GET /api/export`, which
+returns a single JSON document, and `POST /api/import`, which applies one.
+
+- **Secret masking.** The Uptime Kuma push URL carries a secret token and is
+  **masked** in the export exactly as it is in every other GET (`https://host/…/••••`),
+  so the raw token never leaves the box. On import a masked value is ignored:
+  an in-place re-import keeps the stored token, while an import into a fresh
+  database leaves the push URL empty for you to re-enter. PEMs are included in
+  full.
+- **Matching (idempotent-ish).** Each responder row updates an existing
+  responder matched by explicit `id`, else by `cert_alias` (first match);
+  otherwise it is created. Re-importing an export is therefore safe to repeat.
+  `MAX_RESPONDERS` is enforced against the rows that would be created.
+- **Validation & safety.** Every responder row is validated independently (the
+  same validation the create endpoint uses). Invalid rows are reported as
+  failures and never written, so one bad row cannot abort the good rows, and all
+  valid writes are committed atomically at the very end (an unexpected error
+  rolls the whole import back). The response is a per-row report with
+  `counts` (`create`/`update`/`skip`/`fail`) and a `reason` for each row.
+- **Dry run.** Send `{"dry_run": true, ...}` to validate and get the full plan
+  back without writing anything.
+- **Scope toggles.** `settings` and `maintenance` are applied when present; set
+  `apply_settings: false` or `apply_maintenance: false` to skip either. Only
+  known settings keys are honoured. Identical maintenance windows are
+  de-duplicated on re-import. Maintenance windows reference their responder by
+  `cert_alias` so they re-attach correctly after an import into a fresh database.
+
+Like every mutation, `POST /api/import` requires authentication, the
+`X-Requested-With` header and a JSON body.
 
 ## Migrating from the old version
 

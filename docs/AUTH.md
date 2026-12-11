@@ -7,10 +7,22 @@ OCSP Monitor supports two sign-in methods, which can be used together:
 - A **local username/password** account (argon2id-hashed), as a fallback and a
   break-glass recovery path.
 
-This app has **no roles or per-object permissions** — it is a single shared
-monitor. The authorization model is therefore simple: **any authenticated user
-has full access.** You can optionally restrict *who may sign in via the IdP* to
-members of specific groups (see [Restricting SSO to groups](#restricting-sso-to-groups)).
+The app has **two roles** (see [Roles](#roles-admin-vs-viewer)):
+
+- **`admin`** — full read/write access (create/update/delete responders and
+  maintenance windows, run on-demand checks, change settings).
+- **`viewer`** — read-only: may load every page and `GET` endpoint and view the
+  reports, but any mutating request (`POST`/`PUT`/`PATCH`/`DELETE`) is refused
+  with `403`.
+
+You can also restrict *who may sign in via the IdP* to members of specific
+groups (see [Restricting SSO to groups](#restricting-sso-to-groups)).
+
+> **Changed in this release.** Earlier versions had **no roles**: every
+> authenticated user had full access. Now a non-admin authenticated user is a
+> read-only **viewer**. OIDC users are **viewers by default** and become admins
+> only via `OCSPMON_OIDC_ADMIN_GROUPS` (below); the break-glass local admin
+> stays an admin. This is fail-closed — an unmapped user gets least privilege.
 
 ## Fail-closed by default
 
@@ -58,6 +70,41 @@ gives you local login only.
 - The OIDC flow uses **state** (CSRF) and **nonce** (ID-token replay) validation,
   handled by authlib, and works behind an HTTPS reverse proxy and under a URL
   subpath.
+
+## Roles (admin vs viewer)
+
+Permissions are derived from the users table's `is_admin` flag — there is no
+separate role column and no schema change:
+
+- **admin** (`is_admin = 1`) — full read/write.
+- **viewer** (`is_admin = 0`, the default for any authenticated non-admin) —
+  read-only.
+
+**Enforcement is by HTTP method**, in the single `before_request` auth gate.
+Once a request is authenticated:
+
+- **safe methods** (`GET`, `HEAD`, `OPTIONS`) are allowed for everyone;
+- any **mutating method** (`POST`, `PUT`, `PATCH`, `DELETE`) requires the admin
+  role — a viewer gets `403`.
+
+This covers every write uniformly: creating/updating/deleting responders,
+enable/disable, editing history, maintenance windows, **settings writes**, and
+the on-demand `/check` (a mutation, so **admin-only**). There is no viewer
+exception list: the one read-that-is-a-POST,
+`POST /api/responders/<id>/kuma-url`, reveals a secret push token and so stays
+admin-only under least privilege.
+
+Who is an admin:
+
+- The **break-glass local admin** (`OCSPMON_BOOTSTRAP_ADMIN_*`) is always
+  provisioned as an admin.
+- **OIDC users** default to **viewer** and are promoted to admin only when they
+  belong to a group listed in `OCSPMON_OIDC_ADMIN_GROUPS` (see
+  [Mapping SSO groups to the admin role](#mapping-sso-groups-to-the-admin-role)).
+  The role is re-derived from the group claim on **every** login, so both
+  promotion and demotion take effect at the user's next sign-in.
+- Other local accounts can be made admins or viewers by setting `is_admin` in
+  the `users` table directly.
 
 ## Turning auth on (local login)
 
@@ -148,6 +195,27 @@ A user whose group claim (`OCSPMON_OIDC_GROUP_CLAIM`, default `groups`) shares n
 value with the allowlist is refused with `403` at the callback. Group names are
 matched exactly. Leave the variable empty to allow all authenticated users.
 
+### Mapping SSO groups to the admin role
+
+By default every OIDC user who signs in is a read-only **viewer**. To grant the
+**admin** role to members of specific groups, list them (comma-separated):
+
+```ini
+OCSPMON_OIDC_ADMIN_GROUPS=ocsp-admins
+```
+
+The admin group is matched against the same group claim
+(`OCSPMON_OIDC_GROUP_CLAIM`). A user in any listed group becomes an admin;
+everyone else is a viewer. **Fail-closed:** if `OCSPMON_OIDC_ADMIN_GROUPS` is
+empty (the default) or the user matches none of it, they get least privilege
+(viewer) — so no OIDC user is an admin until you opt in, and the break-glass
+local admin remains your way in. The role is recomputed on every login, so
+removing a user from the admin group demotes them at their next sign-in.
+
+`OCSPMON_OIDC_ALLOWED_GROUPS` (who may sign in) and `OCSPMON_OIDC_ADMIN_GROUPS`
+(who is an admin) are independent: typically the admin groups are a subset of,
+or disjoint from, the allowed groups.
+
 ### SSO-only
 
 To hide the local form and accept only SSO, set:
@@ -193,6 +261,7 @@ The break-glass admin still works for recovery when the IdP is unavailable.
 | `OCSPMON_OIDC_SCOPES` | `openid email profile` | Requested scopes. |
 | `OCSPMON_OIDC_GROUP_CLAIM` | `groups` | Claim listing the user's groups. |
 | `OCSPMON_OIDC_ALLOWED_GROUPS` | *(empty = all)* | Comma-separated groups allowed to sign in via SSO. |
+| `OCSPMON_OIDC_ADMIN_GROUPS` | *(empty = none)* | Comma-separated groups whose members get the **admin** role; everyone else is a read-only **viewer** (fail-closed). |
 | `OCSPMON_PUBLIC_BASE_URL` | *(derived)* | External origin for building the OIDC redirect URI. |
 
 ## Endpoints
@@ -204,7 +273,7 @@ The break-glass admin still works for recovery when the IdP is unavailable.
 | `POST` | `/api/auth/login` | public | Local login (JSON `{username, password}`; needs `X-Requested-With`). |
 | `GET` | `/api/auth/oidc/login` | public | Begin the OIDC flow (redirects to the IdP). |
 | `GET` | `/api/auth/oidc/callback` | public | OIDC redirect URI (validates state + nonce). |
-| `GET` | `/api/auth/me` | required | The current user. |
+| `GET` | `/api/auth/me` | required | The current user (`{…, is_admin, role}`; `role` is `admin` or `viewer`). |
 | `POST` | `/api/auth/logout` | required | Clear the session. |
 
 ## Dependencies & security pinning

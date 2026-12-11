@@ -5,10 +5,13 @@ Adapted from the reference implementation in ``jgoodloe/ocspcrltesting``
 ``security.py`` and ``docs/AUTH.md``), reworked for THIS app's stack and model:
 
   * Single-process **Flask + SQLite**, not FastAPI/async/Postgres.
-  * **No roles or workspaces** — so, per the brief, any authenticated user gets
-    full access. An optional ``OCSPMON_OIDC_ALLOWED_GROUPS`` restricts who may
-    sign in via the IdP (the single-knob analogue of the reference's
-    group→role mapping).
+  * **Two roles, built on the users table's ``is_admin`` flag**: an ``admin``
+    has full read/write access; a ``viewer`` (any authenticated non-admin) may
+    only read. Enforcement is by HTTP method in the ``before_request`` gate —
+    safe methods (GET/HEAD/OPTIONS) for everyone, mutating methods for admins.
+    ``OCSPMON_OIDC_ALLOWED_GROUPS`` still restricts who may sign in via the IdP;
+    ``OCSPMON_OIDC_ADMIN_GROUPS`` maps IdP groups to the admin role (fail
+    closed: an unmapped user gets least privilege, i.e. viewer).
 
 Behaviours preserved from the reference:
 
@@ -143,6 +146,14 @@ def oidc_allowed_groups():
     return [g.strip() for g in _env("OCSPMON_OIDC_ALLOWED_GROUPS", "").split(",") if g.strip()]
 
 
+def oidc_admin_groups():
+    """Groups whose members are provisioned as ``admin``. Everyone else who is
+    allowed to sign in becomes a read-only ``viewer`` (fail-closed: an unmapped
+    user gets least privilege). Empty (the default) => no OIDC user is an admin;
+    the break-glass local admin is then the only admin."""
+    return [g.strip() for g in _env("OCSPMON_OIDC_ADMIN_GROUPS", "").split(",") if g.strip()]
+
+
 def public_base_url():
     return _env("OCSPMON_PUBLIC_BASE_URL").rstrip("/")
 
@@ -211,23 +222,28 @@ def _touch_last_login(db, uid):
     db.commit()
 
 
-def get_or_create_oidc_user(db, subject, email, display_name):
+def get_or_create_oidc_user(db, subject, email, display_name, is_admin=False):
     """Match on the OIDC ``sub`` (never email), provisioning on first login.
-    Email/name are display-only and refreshed each login (they can change)."""
+    Email/name are display-only and refreshed each login (they can change).
+
+    ``is_admin`` is derived from the IdP group claim on every login and
+    re-synced here, so a user's role always reflects their current group
+    membership (promotion *and* demotion propagate at next sign-in)."""
+    admin_flag = 1 if is_admin else 0
     row = _get_user(db, "oidc", subject)
     if row is None:
         db.execute(
-            "INSERT INTO users (provider, subject, email, display_name, is_active, created_at) "
-            "VALUES ('oidc', ?, ?, ?, 1, ?)",
-            (subject, email, display_name or email or subject, _now_iso()),
+            "INSERT INTO users (provider, subject, email, display_name, is_admin, is_active, created_at) "
+            "VALUES ('oidc', ?, ?, ?, ?, 1, ?)",
+            (subject, email, display_name or email or subject, admin_flag, _now_iso()),
         )
         db.commit()
         row = _get_user(db, "oidc", subject)
-        log.info("provisioned OIDC user sub=%s", subject)
+        log.info("provisioned OIDC user sub=%s role=%s", subject, "admin" if is_admin else "viewer")
     else:
         db.execute(
-            "UPDATE users SET email=COALESCE(?, email), display_name=COALESCE(?, display_name) WHERE id=?",
-            (email, display_name, row["id"]),
+            "UPDATE users SET email=COALESCE(?, email), display_name=COALESCE(?, display_name), is_admin=? WHERE id=?",
+            (email, display_name, admin_flag, row["id"]),
         )
         db.commit()
     _touch_last_login(db, row["id"])
@@ -286,6 +302,27 @@ def current_user():
     if row is None or not row["is_active"]:
         return None
     return row
+
+
+# --------------------------------------------------------------------------- #
+# Roles. Permissions are derived from the users table's ``is_admin`` flag: an
+# admin has full read/write access, a viewer may only read. Fail closed — any
+# authenticated user who is not an admin is a viewer (least privilege).
+# --------------------------------------------------------------------------- #
+ROLE_ADMIN = "admin"
+ROLE_VIEWER = "viewer"
+
+
+def role_for_user(row):
+    """Map a user row to its role. None in, None out (no session)."""
+    if row is None:
+        return None
+    return ROLE_ADMIN if row["is_admin"] else ROLE_VIEWER
+
+
+def current_role():
+    """The authenticated user's role, or None when unauthenticated."""
+    return role_for_user(current_user())
 
 
 def _login(db, uid):
@@ -370,6 +407,16 @@ _PUBLIC_PATHS = {
     "/api/auth/oidc/login",
     "/api/auth/oidc/callback",
 }
+
+# Methods that never mutate state; a viewer may use them freely.
+_SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+
+# Non-safe-method requests that a viewer may nonetheless make, because the route
+# is a read dressed as a POST (CSRF-hardening). Kept empty on purpose: the one
+# POST-that-reads, ``/api/responders/<id>/kuma-url``, reveals a secret push
+# token, so it stays admin-only under least privilege. Paths here are compared
+# after DispatcherMiddleware has stripped URL_PREFIX (so they are prefix-less).
+_VIEWER_WRITE_EXEMPT_PATHS = frozenset()
 
 
 def _bearer_token():
@@ -477,11 +524,29 @@ def _register_routes(app):
         path = request.path
         if path in _PUBLIC_PATHS or path.startswith("/static/"):
             return None
-        if current_user() is not None:
-            return None
-        if path.startswith("/api/"):
-            return jsonify({"message": "Authentication required."}), 401
-        return redirect((_url_prefix() or "") + "/login")
+        user = current_user()
+        if user is None:
+            if path.startswith("/api/"):
+                return jsonify({"message": "Authentication required."}), 401
+            return redirect((_url_prefix() or "") + "/login")
+        # Authenticated. Enforce the role: a viewer (non-admin) may only read.
+        # Any mutating method (POST/PUT/PATCH/DELETE) is forbidden unless the
+        # route is an explicit read-only exception. Fail closed — non-admin is a
+        # viewer regardless of provider.
+        if (
+            request.method not in _SAFE_METHODS
+            and path not in _VIEWER_WRITE_EXEMPT_PATHS
+            and not user["is_admin"]
+        ):
+            log.info(
+                "viewer %s:%s denied %s %s (admin required)",
+                user["provider"], user["subject"], request.method, path,
+            )
+            return jsonify({
+                "message": "Forbidden: your account is read-only (viewer). "
+                           "This action requires the admin role.",
+            }), 403
+        return None
 
     # ---- login page --------------------------------------------------------
     @app.route("/login")
@@ -515,7 +580,7 @@ def _register_routes(app):
         return jsonify({
             "id": u["id"], "provider": u["provider"], "subject": u["subject"],
             "email": u["email"], "display_name": u["display_name"],
-            "is_admin": bool(u["is_admin"]),
+            "is_admin": bool(u["is_admin"]), "role": role_for_user(u),
         })
 
     @app.route("/api/auth/logout", methods=["POST"])
@@ -583,7 +648,15 @@ def _register_routes(app):
             log.info("OIDC user sub=%s rejected: not in an allowed group", sub)
             return jsonify({"message": "Your account is not permitted to access this app."}), 403
 
+        # Derive the role from the same group claim. Admin only when the user is
+        # in a configured admin group; otherwise viewer. Fail closed: with no
+        # admin group configured (or no match), the user gets least privilege.
+        admin_groups = oidc_admin_groups()
+        is_admin = bool(admin_groups) and bool(set(groups) & set(admin_groups))
+
         db = _get_db()
-        uid = get_or_create_oidc_user(db, str(sub), claims.get("email"), claims.get("name"))
+        uid = get_or_create_oidc_user(
+            db, str(sub), claims.get("email"), claims.get("name"), is_admin=is_admin
+        )
         _login(db, uid)
         return redirect((_url_prefix() or "") + "/")

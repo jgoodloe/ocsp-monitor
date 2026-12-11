@@ -45,6 +45,18 @@ entries under **Unreleased** into a dated version section.
   (no new dependency). Fail-closed: gated by an optional dedicated bearer token
   `OCSPMON_METRICS_TOKEN` (constant-time compare); public only in open mode when
   no token is set, otherwise the token is required.
+- Add **role-based access control** (`admin` vs `viewer`), built on the existing
+  `users.is_admin` flag (no schema change). A `viewer` is any authenticated
+  non-admin and is **read-only**: the `before_request` auth gate now allows safe
+  methods (GET/HEAD/OPTIONS) for everyone but refuses any mutating request
+  (POST/PUT/PATCH/DELETE), including settings writes and the on-demand `/check`,
+  with `403` unless the user is an admin. OIDC roles are derived from the group
+  claim via the new `OCSPMON_OIDC_ADMIN_GROUPS` (fail-closed: an unmapped user
+  gets least privilege, i.e. viewer) and re-synced on every login; the
+  break-glass local admin stays an admin. `GET /api/auth/me` now returns `role`.
+  **Behaviour change:** this replaces the previously documented "no roles — any
+  authenticated user has full access" model; OIDC users are now viewers until
+  added to an admin group. See `docs/AUTH.md`.
 
 ## v1.2.0 - 2026-12-11
 

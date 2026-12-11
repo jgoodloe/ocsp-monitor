@@ -250,6 +250,165 @@ def test_local_login_can_be_disabled(tmp_path):
 
 
 # --------------------------------------------------------------------------- #
+# Role-based access control (admin vs viewer)
+# --------------------------------------------------------------------------- #
+def _promote_demote(mod, provider, subject, is_admin):
+    """Flip a user's is_admin directly in the DB (simulates provisioning)."""
+    with closing(mod.raw_db()) as db:
+        db.execute(
+            "UPDATE users SET is_admin=? WHERE provider=? AND subject=?",
+            (1 if is_admin else 0, provider, subject),
+        )
+        db.commit()
+
+
+def _make_viewer_app(tmp_path):
+    """A local-auth app whose 'admin' break-glass account is demoted to a
+    viewer, so we can drive read/write enforcement from a logged-in viewer."""
+    mod = _local_auth_app(tmp_path)
+    _promote_demote(mod, "local", "admin", is_admin=False)
+    return mod
+
+
+def _login_local(c, username="admin", password="correct horse battery staple"):
+    r = c.post(
+        "/api/auth/login",
+        json={"username": username, "password": password},
+        headers={"X-Requested-With": "XMLHttpRequest"},
+    )
+    assert r.status_code == 200, r.data
+    return c
+
+
+def test_admin_can_read_and_write(tmp_path):
+    """The break-glass admin keeps full access: reads AND writes succeed."""
+    mod = _local_auth_app(tmp_path)
+    c = _login_local(client_for(mod))
+    # /me reports the admin role.
+    me = c.get("/api/auth/me").get_json()
+    assert me["is_admin"] is True
+    assert me["role"] == "admin"
+    # Read.
+    assert c.get("/api/responders").status_code == 200
+    # Write (create): a valid payload is accepted (201), i.e. not blocked by RBAC.
+    r = c.post(
+        "/api/responders",
+        json={
+            "cert_alias": "rbac-admin",
+            "cert_pem": "-----BEGIN CERTIFICATE-----\nx\n-----END CERTIFICATE-----",
+            "issuer_pem": "-----BEGIN CERTIFICATE-----\ny\n-----END CERTIFICATE-----",
+        },
+        headers={"X-Requested-With": "XMLHttpRequest"},
+    )
+    assert r.status_code not in (401, 403)
+
+
+def test_viewer_can_read(tmp_path):
+    mod = _make_viewer_app(tmp_path)
+    c = _login_local(client_for(mod))
+    me = c.get("/api/auth/me").get_json()
+    assert me["is_admin"] is False
+    assert me["role"] == "viewer"
+    # Representative reads are allowed.
+    assert c.get("/api/responders").status_code == 200
+    assert c.get("/api/reports/uptime").status_code == 200
+    assert c.get("/api/settings").status_code == 200
+
+
+def test_viewer_cannot_write(tmp_path):
+    mod = _make_viewer_app(tmp_path)
+    c = _login_local(client_for(mod))
+    hdr = {"X-Requested-With": "XMLHttpRequest"}
+
+    # Create (POST) -> 403.
+    r = c.post(
+        "/api/responders",
+        json={
+            "cert_alias": "nope",
+            "cert_pem": "-----BEGIN CERTIFICATE-----\nx\n-----END CERTIFICATE-----",
+            "issuer_pem": "-----BEGIN CERTIFICATE-----\ny\n-----END CERTIFICATE-----",
+        },
+        headers=hdr,
+    )
+    assert r.status_code == 403
+
+    # Update (PUT) -> 403.
+    assert c.put("/api/responders/1", json={"cert_alias": "x"}, headers=hdr).status_code == 403
+    # Delete -> 403.
+    assert c.delete("/api/responders/1", headers=hdr).status_code == 403
+    # Settings write (PUT) -> 403.
+    assert c.put("/api/settings", json={}, headers=hdr).status_code == 403
+    # On-demand check is a mutation -> admin only -> 403 for a viewer.
+    assert c.post("/api/responders/1/check", headers=hdr).status_code == 403
+
+
+def test_viewer_write_denied_before_route_logic(tmp_path):
+    """The 403 is produced by the auth gate, so even a non-existent id is
+    blocked for a viewer (never reaches the 404 path)."""
+    mod = _make_viewer_app(tmp_path)
+    c = _login_local(client_for(mod))
+    r = c.delete("/api/responders/999999", headers={"X-Requested-With": "XMLHttpRequest"})
+    assert r.status_code == 403
+
+
+def test_oidc_admin_group_maps_to_admin(tmp_path, monkeypatch):
+    mod = _oidc_app(tmp_path, OCSPMON_OIDC_ADMIN_GROUPS="ocsp-admins")
+    _mock_oidc(monkeypatch, mod, {"sub": "adm", "email": "a@e.com", "groups": ["ocsp-admins", "other"]})
+    c = client_for(mod)
+    assert c.get("/api/auth/oidc/callback?state=s&code=c").status_code == 302
+    me = c.get("/api/auth/me").get_json()
+    assert me["role"] == "admin"
+    assert me["is_admin"] is True
+
+
+def test_oidc_non_admin_group_maps_to_viewer(tmp_path, monkeypatch):
+    """A signed-in OIDC user who is not in an admin group is a read-only viewer
+    (fail closed), even though they are allowed to sign in."""
+    mod = _oidc_app(tmp_path, OCSPMON_OIDC_ADMIN_GROUPS="ocsp-admins")
+    _mock_oidc(monkeypatch, mod, {"sub": "usr", "email": "u@e.com", "groups": ["ocsp-users"]})
+    c = client_for(mod)
+    assert c.get("/api/auth/oidc/callback?state=s&code=c").status_code == 302
+    me = c.get("/api/auth/me").get_json()
+    assert me["role"] == "viewer"
+    assert me["is_admin"] is False
+    # And a write is forbidden.
+    r = c.post("/api/responders/1/check", headers={"X-Requested-With": "XMLHttpRequest"})
+    assert r.status_code == 403
+    # ...but a read is fine.
+    assert c.get("/api/responders").status_code == 200
+
+
+def test_oidc_no_admin_groups_configured_is_viewer(tmp_path, monkeypatch):
+    """With no admin-group mapping configured at all, OIDC users default to
+    viewer (least privilege); the break-glass local admin remains the admin."""
+    mod = _oidc_app(tmp_path)  # no OCSPMON_OIDC_ADMIN_GROUPS
+    _mock_oidc(monkeypatch, mod, {"sub": "anyone", "email": "x@e.com", "groups": ["ocsp-admins"]})
+    c = client_for(mod)
+    assert c.get("/api/auth/oidc/callback?state=s&code=c").status_code == 302
+    assert c.get("/api/auth/me").get_json()["role"] == "viewer"
+
+
+def test_oidc_role_resynced_on_each_login(tmp_path):
+    """Role is re-derived from the group claim at each login: demotion as well
+    as promotion propagates."""
+    mod = _oidc_app(tmp_path, OCSPMON_OIDC_ADMIN_GROUPS="ocsp-admins")
+    with closing(mod.raw_db()) as db:
+        uid = mod.auth.get_or_create_oidc_user(db, "s1", "a@e.com", "A", is_admin=True)
+        assert db.execute("SELECT is_admin FROM users WHERE id=?", (uid,)).fetchone()["is_admin"] == 1
+        # Next login without the admin group -> demoted to viewer.
+        mod.auth.get_or_create_oidc_user(db, "s1", "a@e.com", "A", is_admin=False)
+        assert db.execute("SELECT is_admin FROM users WHERE id=?", (uid,)).fetchone()["is_admin"] == 0
+
+
+def test_bootstrap_admin_stays_admin(tmp_path):
+    """The break-glass admin is provisioned with the admin role."""
+    mod = _local_auth_app(tmp_path)
+    with closing(mod.raw_db()) as db:
+        row = db.execute("SELECT is_admin FROM users WHERE provider='local' AND subject='admin'").fetchone()
+        assert row["is_admin"] == 1
+
+
+# --------------------------------------------------------------------------- #
 # Password hashing
 # --------------------------------------------------------------------------- #
 def test_password_hashing_is_argon2(tmp_path):

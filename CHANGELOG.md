@@ -37,6 +37,14 @@ entries under **Unreleased** into a dated version section.
   atomically, and `dry_run` validates without writing. Masked push URLs are not
   written back, so an in-place re-import preserves the stored token. Respects
   `MAX_RESPONDERS` and the existing auth / `X-Requested-With` / rate-limit guards.
+- Add a Prometheus `/metrics` endpoint (OpenMetrics text exposition) for
+  Grafana/Alertmanager: per-responder gauges `ocspmon_responder_up`,
+  `ocspmon_responder_enabled`, `ocspmon_response_time_ms` and
+  `ocspmon_last_check_age_seconds` (labelled by `responder` id + `alias` only),
+  plus `ocspmon_responders_total` / `ocspmon_responders_enabled`. Hand-rolled
+  (no new dependency). Fail-closed: gated by an optional dedicated bearer token
+  `OCSPMON_METRICS_TOKEN` (constant-time compare); public only in open mode when
+  no token is set, otherwise the token is required.
 
 ## v1.2.0 - 2026-12-11
 

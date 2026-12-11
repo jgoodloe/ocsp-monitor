@@ -23,6 +23,7 @@
   }
   header h1 { font-size: 18px; margin: 0; display: flex; align-items: center; gap: 10px; }
   header h1 .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--accent); }
+  header h1 .ver { font-size: 12px; font-weight: 400; color: var(--muted); letter-spacing: .02em; }
   .toolbar { display: flex; gap: 8px; align-items: center; }
   main { padding: 24px; max-width: 1200px; margin: 0 auto; }
   button {
@@ -122,7 +123,7 @@
 </head>
 <body>
 <header>
-  <h1><span class="dot"></span> OCSP Monitor</h1>
+  <h1><span class="dot"></span> OCSP Monitor <span class="ver" id="appVersion" title="Running version"></span></h1>
   <div class="toolbar">
     <span class="msg muted" id="globalMsg"></span>
     <span class="msg muted" id="authUser" style="display:none"></span>
@@ -794,8 +795,17 @@ async function initAuth() {
   } catch (e) { /* non-fatal */ }
 }
 
+// Show the running backend version (from the public health endpoint) in the header.
+async function loadVersion() {
+  try {
+    const s = await (await fetch(API('/status'))).json();
+    if (s && s.version) document.getElementById('appVersion').textContent = 'v' + s.version;
+  } catch (e) { /* non-fatal */ }
+}
+
 async function init() {
   initAuth();
+  loadVersion();
   await loadTests();
   // Preload the global default so the Add form shows it before Settings is opened.
   try { globalDefaultTests = (await (await fetch(API('/settings'))).json()).default_tests || []; }

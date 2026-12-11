@@ -6,6 +6,12 @@ entries under **Unreleased** into a dated version section.
 
 ## Unreleased
 
+- Persist a per-check response-time time series: a new `samples` table records
+  one row on every check (not just on status changes), exposed via
+  `GET /api/responders/{id}/response-times` with the same `from`/`to` window
+  params as the report endpoints. The series is capped per responder by
+  `OCSPMON_SAMPLE_LIMIT` (default `HISTORY_LIMIT`) and pruned on write.
+
 ## v1.2.0 - 2026-12-11
 
 - Add authentication: OIDC SSO (authlib, matched on the stable `sub` claim) and

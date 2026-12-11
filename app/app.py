@@ -66,6 +66,9 @@ SCHEDULER_INTERVAL = int(os.environ.get("SCHEDULER_INTERVAL", "30"))
 OCSP_TIMEOUT = int(os.environ.get("OCSP_TIMEOUT", "30"))
 # Number of history rows retained per responder.
 HISTORY_LIMIT = int(os.environ.get("HISTORY_LIMIT", "200"))
+# Number of per-check response-time samples retained per responder. Pruned on
+# write so the time series can't grow without bound. 0 = unlimited.
+SAMPLE_LIMIT = int(os.environ.get("OCSPMON_SAMPLE_LIMIT", str(HISTORY_LIMIT)))
 LOG_LEVEL = os.environ.get("LOG_LEVEL", "INFO").upper()
 
 
@@ -226,6 +229,20 @@ CREATE TABLE IF NOT EXISTS history (
 CREATE INDEX IF NOT EXISTS idx_history_responder
     ON history(responder_id, timestamp DESC);
 
+-- Per-check response-time time series. Unlike `history` (which records status
+-- CHANGES only), this records one row on EVERY check so latency trends can be
+-- plotted. Capped per responder (SAMPLE_LIMIT), pruned on write.
+CREATE TABLE IF NOT EXISTS samples (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    responder_id INTEGER NOT NULL,
+    ts           TEXT NOT NULL,
+    response_ms  INTEGER,
+    status       TEXT NOT NULL DEFAULT '',
+    FOREIGN KEY (responder_id) REFERENCES responders(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_samples_responder
+    ON samples(responder_id, ts);
+
 -- Audit log of enable/disable (and create) events, used both for the audit
 -- trail and to exclude "disabled" periods from uptime reports.
 CREATE TABLE IF NOT EXISTS audit_events (
@@ -330,6 +347,35 @@ def add_audit(db, responder_id, event, ts=None):
         "INSERT INTO audit_events (responder_id, event, timestamp) VALUES (?, ?, ?)",
         (responder_id, event, ts or now_iso()),
     )
+
+
+def _prune_samples(db, rid, limit):
+    """Cap stored response-time samples per responder, keeping the most recent
+    `limit` rows (by timestamp, id as tiebreaker). limit <= 0 means unlimited."""
+    if limit <= 0:
+        return
+    db.execute(
+        """DELETE FROM samples
+            WHERE responder_id=?
+              AND id NOT IN (
+                  SELECT id FROM samples WHERE responder_id=?
+                  ORDER BY ts DESC, id DESC LIMIT ?
+              )""",
+        (rid, rid, limit),
+    )
+
+
+def record_sample(db, rid, response_ms, status, ts=None, limit=None):
+    """Append one per-check response-time sample and prune to the cap.
+
+    Pruning happens on every write so the series is self-bounding regardless of
+    how long a responder has been monitored. Does not commit (the caller does).
+    """
+    db.execute(
+        "INSERT INTO samples (responder_id, ts, response_ms, status) VALUES (?,?,?,?)",
+        (rid, ts or now_iso(), response_ms, status),
+    )
+    _prune_samples(db, rid, SAMPLE_LIMIT if limit is None else limit)
 
 
 # --------------------------------------------------------------------------- #
@@ -1018,6 +1064,10 @@ def check_responder(db, row):
             (rid, rid, HISTORY_LIMIT),
         )
         log.info("[Worker] '%s' status changed %s -> %s", alias, prev_status, result.status)
+
+    # Record the response-time sample for this check (every check, not just on a
+    # status change), pruning the per-responder series to its cap.
+    record_sample(db, rid, result.response_ms, result.status, ts=now.isoformat())
 
     db.commit()
 
@@ -1768,6 +1818,39 @@ def responder_history(rid):
         (rid, limit),
     ).fetchall()
     return jsonify([dict(r) for r in rows])
+
+
+@app.route("/api/responders/<int:rid>/response-times", methods=["GET"])
+def responder_response_times(rid):
+    """Return the per-check response-time series over a window.
+
+    Accepts the same `from`/`to` window params as the report endpoints (ISO
+    8601; defaults to the last 30 days ending now). Samples are returned oldest
+    first so they can be plotted directly.
+    """
+    db = get_db()
+    if not db.execute("SELECT 1 FROM responders WHERE id=?", (rid,)).fetchone():
+        return jsonify({"message": "Not found"}), 404
+    win_end = _parse_ts(request.args.get("to")) or datetime.now(timezone.utc)
+    win_start = _parse_ts(request.args.get("from")) or (win_end - timedelta(days=30))
+    if win_end <= win_start:
+        return jsonify({"message": "'to' must be after 'from'."}), 400
+    # Stored timestamps and the parsed bounds are all ISO 8601 in UTC (+00:00),
+    # so a lexical range scan over the indexed `ts` column is correct here.
+    rows = db.execute(
+        "SELECT ts, response_ms, status FROM samples "
+        "WHERE responder_id=? AND ts>=? AND ts<=? ORDER BY ts ASC, id ASC",
+        (rid, win_start.isoformat(), win_end.isoformat()),
+    ).fetchall()
+    return jsonify({
+        "responder_id": rid,
+        "from": win_start.isoformat(),
+        "to": win_end.isoformat(),
+        "samples": [
+            {"ts": r["ts"], "response_ms": r["response_ms"], "status": r["status"]}
+            for r in rows
+        ],
+    })
 
 
 # ---- Downtime comments & exclusion ---- #

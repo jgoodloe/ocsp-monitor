@@ -347,6 +347,7 @@ All endpoints are under `<prefix>/api`:
 | POST | `/api/responders/{id}/enable` | Enable the monitor (audited). |
 | POST | `/api/responders/{id}/disable` | Disable the monitor (audited). |
 | GET | `/api/responders/{id}/history?limit=N` | Status-change history (with `id` + `comment`). |
+| GET | `/api/responders/{id}/response-times` | Per-check response-time series over a `from`/`to` window. |
 | GET | `/api/responders/{id}/audit` | Enable/disable/create audit log. |
 | PUT | `/api/history/{id}` | Set/clear the `comment` and/or the report `excluded` flag on a status-change row. |
 | GET/POST | `/api/maintenance` | List / create maintenance windows. |
@@ -359,6 +360,12 @@ All endpoints are under `<prefix>/api`:
 The report endpoints accept `from`/`to` (ISO 8601), `responder_ids` (CSV; empty
 = all), `down_mode` (`not_valid`|`error_only`), `disabled_mode`
 (`exclude`|`down`|`ignore`), and `exclude_maintenance` (`true`|`false`).
+
+The response-times endpoint records one sample on **every** check (not just on
+status changes) as `{ts, response_ms, status}`, oldest first, and accepts the
+same `from`/`to` window params (defaulting to the last 30 days). The series is
+capped per responder by `OCSPMON_SAMPLE_LIMIT` (default `HISTORY_LIMIT`) and
+pruned on write, so it can't grow unbounded.
 
 Responder objects carry a `tests` field: `null` means "inherit the global
 default set", and an array of test keys (e.g. `["cert_status","signature"]`)

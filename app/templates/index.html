@@ -189,6 +189,10 @@
       <span class="muted">— only used by the “Response-time threshold” test; blank inherits the global default</span></label>
     <input type="number" id="f_resptime" min="1" placeholder="inherit global default">
 
+    <label style="margin-top:14px">Certificate expiry lead time (days)
+      <span class="muted">— only used by the “Subject-cert expiry” test; blank inherits the global default, 0 disables it</span></label>
+    <input type="number" id="f_certexp" min="0" placeholder="inherit global default">
+
     <div class="errors" id="formErrors"></div>
     <div class="modal-actions">
       <button class="secondary" onclick="closeForm()">Cancel</button>
@@ -228,6 +232,9 @@
     <div id="s_tests_box" class="tests-box"></div>
     <label style="margin-top:16px">Default response-time threshold (ms)</label>
     <input type="number" id="s_resptime" min="1" placeholder="2000">
+    <label style="margin-top:16px">Default certificate expiry lead time (days)
+      <span class="muted">— used by the “Subject-cert expiry” test; 0 disables it</span></label>
+    <input type="number" id="s_certexp" min="0" placeholder="0">
     <div class="modal-actions">
       <button class="secondary" onclick="closeSettings()">Cancel</button>
       <button onclick="saveSettings()">Save</button>
@@ -338,6 +345,7 @@ const SHORT_TEST = {
   cert_status: 'status', cert_id_match: 'certID', signature: 'signature',
   signing_cert_validity: 'signerValid', this_update: 'thisUpdate',
   next_update: 'nextUpdate', nonce: 'nonce', response_time: 'respTime',
+  cert_expiry: 'certExpiry',
 };
 
 async function loadTests() {
@@ -432,7 +440,7 @@ function testPills(checks) {
 function openForm() {
   editingId = null;
   document.getElementById('formTitle').textContent = 'Add responder';
-  ['f_alias','f_cert','f_issuer','f_uri','f_kuma','f_resptime'].forEach(i => document.getElementById(i).value = '');
+  ['f_alias','f_cert','f_issuer','f_uri','f_kuma','f_resptime','f_certexp'].forEach(i => document.getElementById(i).value = '');
   document.getElementById('f_kuma').placeholder = 'https://status.example.com/api/push/TOKEN';
   document.getElementById('f_freq').value = 60;
   document.getElementById('f_enabled').checked = true;
@@ -460,6 +468,7 @@ function populateForm(r) {
   document.getElementById('f_freq').value = r.frequency_min;
   document.getElementById('f_enabled').checked = r.enabled;
   document.getElementById('f_resptime').value = (r.response_time_ms == null ? '' : r.response_time_ms);
+  document.getElementById('f_certexp').value = (r.cert_expiry_warn_days == null ? '' : r.cert_expiry_warn_days);
   const inherit = (r.tests == null);
   document.getElementById('f_tests_inherit').checked = inherit;
   renderTestChecks('f_tests_box', 'f_t_', inherit ? globalDefaultTests : r.tests);
@@ -513,6 +522,9 @@ async function saveForm() {
     // '' => inherit the global default threshold; a number => this responder's own.
     response_time_ms: document.getElementById('f_resptime').value === ''
       ? null : parseInt(document.getElementById('f_resptime').value),
+    // '' => inherit the global default lead time; a number => this responder's own.
+    cert_expiry_warn_days: document.getElementById('f_certexp').value === ''
+      ? null : parseInt(document.getElementById('f_certexp').value),
   };
   const btn = document.getElementById('saveBtn');
   btn.disabled = true;
@@ -581,6 +593,8 @@ async function openSettings() {
   globalDefaultTests = s.default_tests || [];
   renderTestChecks('s_tests_box', 's_t_', globalDefaultTests);
   document.getElementById('s_resptime').value = s.default_response_time_ms || '';
+  document.getElementById('s_certexp').value =
+    (s.default_cert_expiry_warn_days == null ? '' : s.default_cert_expiry_warn_days);
   document.getElementById('settingsOverlay').classList.add('open');
 }
 function closeSettings() { document.getElementById('settingsOverlay').classList.remove('open'); }
@@ -591,6 +605,7 @@ async function saveSettings() {
     uptime_kuma_logging: document.getElementById('s_kuma').checked,
     default_tests: selectedTests('s_tests_box'),
     default_response_time_ms: parseInt(document.getElementById('s_resptime').value) || 2000,
+    default_cert_expiry_warn_days: parseInt(document.getElementById('s_certexp').value) || 0,
   });
   globalDefaultTests = selectedTests('s_tests_box');
   closeSettings(); flash('Settings saved.');

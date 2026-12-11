@@ -6,6 +6,15 @@ entries under **Unreleased** into a dated version section.
 
 ## Unreleased
 
+- Add a **Subject-cert expiry** verification test (#42): warns/fails when the
+  monitored certificate's own `notAfter` is within a configurable lead time (or
+  already past), independent of OCSP-response freshness. Opt-in, with a global
+  default lead time (`default_cert_expiry_warn_days`, seeded from the new
+  `OCSPMON_CERT_EXPIRY_WARN_DAYS` env var) and a per-responder
+  `cert_expiry_warn_days` override (additive DB migration). A lead time of 0
+  keeps it lenient, so existing deployments are unaffected. Shown as a pill in
+  the dashboard and catalogued by `/api/tests`.
+
 ## v1.2.0 - 2026-12-11
 
 - Add authentication: OIDC SSO (authlib, matched on the stable `sub` claim) and

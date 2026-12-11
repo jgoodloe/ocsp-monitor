@@ -132,6 +132,7 @@ EVAL_TESTS = [
     ("next_update",   "nextUpdate freshness (present, not in the past)"),
     ("nonce",         "Nonce echo (response echoes the request nonce)"),
     ("response_time", "Response-time threshold (round-trip under the limit)"),
+    ("cert_expiry",   "Subject-cert expiry (notAfter not within the lead time)"),
 ]
 # Foundational tests are prerequisites in a chain (each enables the next); when
 # one fails the check cannot continue and dependent tests are skipped. Whether
@@ -150,14 +151,24 @@ def test_group(key):
 
 
 # Default set for new installs: every foundational step, plus the evaluation
-# tests except the two that can surprise people — `nonce` (many responders
-# don't support it) and `response_time` (depends on a threshold). Both opt-in.
+# tests except the three that can surprise people — `nonce` (many responders
+# don't support it), `response_time` (depends on a threshold), and `cert_expiry`
+# (depends on a lead time, and can fail an otherwise-healthy responder). All opt-in.
 DEFAULT_TESTS = FOUNDATIONAL_KEYS + [
     "cert_status", "cert_id_match", "signature",
     "signing_cert_validity", "this_update", "next_update",
 ]
 # Fallback response-time threshold (ms) when neither responder nor global set.
 DEFAULT_RESPONSE_TIME_MS = 2000
+# Fallback lead time (days) before the monitored certificate's notAfter at which
+# the subject-expiry test starts failing, when neither responder nor global sets
+# one. 0 disables it (the test then always passes), so enabling the test on an
+# existing deployment stays lenient until an operator sets a lead time.
+try:
+    DEFAULT_CERT_EXPIRY_WARN_DAYS = max(
+        0, int(os.environ.get("OCSPMON_CERT_EXPIRY_WARN_DAYS", "0")))
+except (TypeError, ValueError):
+    DEFAULT_CERT_EXPIRY_WARN_DAYS = 0
 
 
 def parse_tests(value):
@@ -199,6 +210,7 @@ CREATE TABLE IF NOT EXISTS responders (
     uptime_kuma_url TEXT NOT NULL DEFAULT '',
     tests           TEXT,
     response_time_ms INTEGER,
+    cert_expiry_warn_days INTEGER,
     last_checks     TEXT,
     last_run        TEXT,
     next_run        TEXT,
@@ -268,6 +280,10 @@ DEFAULT_SETTINGS = {
     # Global default response-time threshold (ms) for the response_time test,
     # used by any responder that doesn't set its own.
     "default_response_time_ms": str(DEFAULT_RESPONSE_TIME_MS),
+    # Global default lead time (days) for the cert_expiry test, used by any
+    # responder that doesn't set its own. Seeded from OCSPMON_CERT_EXPIRY_WARN_DAYS
+    # (0 = disabled).
+    "default_cert_expiry_warn_days": str(DEFAULT_CERT_EXPIRY_WARN_DAYS),
 }
 
 
@@ -297,7 +313,8 @@ def init_db():
             r["name"] for r in db.execute("PRAGMA table_info(responders)").fetchall()
         }
         for col, col_type in (("tests", "TEXT"), ("last_checks", "TEXT"),
-                              ("response_time_ms", "INTEGER")):
+                              ("response_time_ms", "INTEGER"),
+                              ("cert_expiry_warn_days", "INTEGER")):
             if col not in existing_cols:
                 db.execute(f"ALTER TABLE responders ADD COLUMN {col} {col_type}")
         hist_cols = {
@@ -595,7 +612,8 @@ def _cert_validity_window(cert):
 
 
 def _evaluate_tests(enabled, ocsp_resp, this_update, next_update, issuer, cert,
-                    elapsed_ms=None, threshold_ms=0, sent_nonce=None):
+                    elapsed_ms=None, threshold_ms=0, sent_nonce=None,
+                    cert_expiry_warn_days=0):
     """Run the enabled selectable tests against a successful OCSP response.
 
     Returns (checks, cert_status_raw). `checks` is a list of per-test dicts.
@@ -705,6 +723,30 @@ def _evaluate_tests(enabled, ocsp_resp, this_update, next_update, issuer, cert,
             add("response_time", True,
                 f"Response time {elapsed_ms} ms is within the {limit} ms threshold.")
 
+    if "cert_expiry" in enabled:
+        lead = int(cert_expiry_warn_days or 0)
+        _, na = _cert_validity_window(cert)
+        if na is None:
+            add("cert_expiry", False,
+                "Certificate has no notAfter date to evaluate.")
+        elif now > na:
+            add("cert_expiry", False,
+                f"Certificate has expired (notAfter {na.isoformat()}).")
+        elif lead <= 0:
+            add("cert_expiry", True,
+                f"Certificate is valid until {na.isoformat()} "
+                f"(no expiry lead time configured).")
+        else:
+            days_left = (na - now).days
+            if na - now <= timedelta(days=lead):
+                add("cert_expiry", False,
+                    f"Certificate expires in {days_left} day(s) "
+                    f"(notAfter {na.isoformat()}), within the {lead}-day lead time.")
+            else:
+                add("cert_expiry", True,
+                    f"Certificate expires in {days_left} day(s) "
+                    f"(notAfter {na.isoformat()}), beyond the {lead}-day lead time.")
+
     return checks, cert_status
 
 
@@ -740,7 +782,7 @@ def _compose_message(checks, enabled):
 
 
 def run_ocsp_check(cert_pem, issuer_pem, ocsp_uri, enabled_tests=None,
-                   timeout=OCSP_TIMEOUT, threshold_ms=0):
+                   timeout=OCSP_TIMEOUT, threshold_ms=0, cert_expiry_warn_days=0):
     """Build a real OCSP request, POST it, parse the response, and evaluate the
     selected verification tests.
 
@@ -894,6 +936,7 @@ def run_ocsp_check(cert_pem, issuer_pem, ocsp_uri, enabled_tests=None,
     eval_checks, cert_status_raw = _evaluate_tests(
         enabled, ocsp_resp, this_update, next_update, issuer, cert,
         elapsed_ms=elapsed_ms, threshold_ms=threshold_ms, sent_nonce=sent_nonce,
+        cert_expiry_warn_days=cert_expiry_warn_days,
     )
     checks.extend(eval_checks)
 
@@ -961,6 +1004,23 @@ def resolve_threshold_ms(db, row):
         return DEFAULT_RESPONSE_TIME_MS
 
 
+def resolve_cert_expiry_warn_days(db, row):
+    """The cert-expiry lead time (days) for this responder: its own if set,
+    otherwise the global default. 0 means the test is effectively disabled."""
+    own = (row["cert_expiry_warn_days"]
+           if "cert_expiry_warn_days" in row.keys() else None)
+    if own is not None:
+        try:
+            return max(0, int(own))
+        except (TypeError, ValueError):
+            pass
+    try:
+        return max(0, int(get_setting(db, "default_cert_expiry_warn_days",
+                                      str(DEFAULT_CERT_EXPIRY_WARN_DAYS))))
+    except (TypeError, ValueError):
+        return DEFAULT_CERT_EXPIRY_WARN_DAYS
+
+
 def check_responder(db, row):
     rid = row["id"]
     alias = row["cert_alias"]
@@ -970,14 +1030,16 @@ def check_responder(db, row):
 
     enabled_tests = resolve_tests(db, row)
     threshold_ms = resolve_threshold_ms(db, row)
+    cert_expiry_warn_days = resolve_cert_expiry_warn_days(db, row)
     if debug:
-        log.info("[Worker] checking '%s' (id=%s) uri=%s tests=%s threshold=%sms",
+        log.info("[Worker] checking '%s' (id=%s) uri=%s tests=%s threshold=%sms "
+                 "expiry_lead=%sd",
                  alias, rid, row["ocsp_uri"], ",".join(enabled_tests) or "none",
-                 threshold_ms)
+                 threshold_ms, cert_expiry_warn_days)
 
     result = run_ocsp_check(
         row["cert_pem"], row["issuer_pem"], row["ocsp_uri"], enabled_tests,
-        threshold_ms=threshold_ms,
+        threshold_ms=threshold_ms, cert_expiry_warn_days=cert_expiry_warn_days,
     )
 
     now = datetime.now(timezone.utc)
@@ -1479,6 +1541,9 @@ def responder_to_dict(row, include_pem=True):
         # None means "inherit the global default threshold".
         "response_time_ms": (row["response_time_ms"]
                              if "response_time_ms" in row.keys() else None),
+        # None means "inherit the global default cert-expiry lead time".
+        "cert_expiry_warn_days": (row["cert_expiry_warn_days"]
+                                  if "cert_expiry_warn_days" in row.keys() else None),
         "last_checks": _load_checks(row["last_checks"] if "last_checks" in row.keys() else None),
         "last_run": row["last_run"],
         "next_run": row["next_run"],
@@ -1608,9 +1673,10 @@ def create_responder():
     cur = db.execute(
         """INSERT INTO responders
            (cert_alias, cert_pem, issuer_pem, ocsp_uri, frequency_min,
-            enabled, uptime_kuma_url, tests, response_time_ms, next_run, status,
+            enabled, uptime_kuma_url, tests, response_time_ms,
+            cert_expiry_warn_days, next_run, status,
             last_message, created_at, updated_at)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (
             data["cert_alias"].strip(),
             data["cert_pem"].strip(),
@@ -1621,6 +1687,7 @@ def create_responder():
             normalize_kuma_url(data.get("uptime_kuma_url")),
             _tests_to_db(data.get("tests")),
             _int_or_none(data.get("response_time_ms")),
+            _int_or_none(data.get("cert_expiry_warn_days")),
             now,  # schedule an immediate first run
             "Unknown",
             "Configuration created.",
@@ -1665,6 +1732,9 @@ def update_responder(rid):
         "tests": _tests_to_db(data["tests"]) if "tests" in data else row["tests"],
         "response_time_ms": (_int_or_none(data["response_time_ms"])
                              if "response_time_ms" in data else row["response_time_ms"]),
+        "cert_expiry_warn_days": (
+            _int_or_none(data["cert_expiry_warn_days"])
+            if "cert_expiry_warn_days" in data else row["cert_expiry_warn_days"]),
     }
     # Re-check immediately if cert material changed.
     next_run = row["next_run"]
@@ -1674,13 +1744,13 @@ def update_responder(rid):
     db.execute(
         """UPDATE responders SET cert_alias=?, cert_pem=?, issuer_pem=?, ocsp_uri=?,
                frequency_min=?, enabled=?, uptime_kuma_url=?, tests=?,
-               response_time_ms=?, next_run=?, updated_at=?
+               response_time_ms=?, cert_expiry_warn_days=?, next_run=?, updated_at=?
            WHERE id=?""",
         (
             fields["cert_alias"], fields["cert_pem"], fields["issuer_pem"],
             fields["ocsp_uri"], fields["frequency_min"], fields["enabled"],
             fields["uptime_kuma_url"], fields["tests"], fields["response_time_ms"],
-            next_run, now_iso(), rid,
+            fields["cert_expiry_warn_days"], next_run, now_iso(), rid,
         ),
     )
     # Audit an enable/disable that happened via the edit form.
@@ -1941,6 +2011,9 @@ def put_settings():
             sv = ",".join(parse_tests(v) or [])
         elif k == "default_response_time_ms":
             sv = str(_int_or_none(v) or DEFAULT_RESPONSE_TIME_MS)
+        elif k == "default_cert_expiry_warn_days":
+            parsed = _int_or_none(v)
+            sv = str(max(0, parsed) if parsed is not None else DEFAULT_CERT_EXPIRY_WARN_DAYS)
         elif v is True:
             sv = "true"
         elif v is False:

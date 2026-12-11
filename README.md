@@ -100,6 +100,7 @@ several certs from the same CA).
 | `MAX_RESPONDERS` | `100` | Maximum responders (0 = unlimited). |
 | `RATE_LIMIT_MUTATE` | `60` | Per-IP create/update/delete/settings requests per minute (0 = off). |
 | `RATE_LIMIT_CHECK` | `20` | Per-IP on-demand check requests per minute (0 = off). |
+| `OCSPMON_CERT_EXPIRY_WARN_DAYS` | `0` | Seeds the global default lead time (days) for the **Subject-cert expiry** test. `0` keeps that test lenient (always passes) until a lead time is set in Settings or per responder. |
 
 Authentication adds its own `OCSPMON_*` variables (session secret, local admin,
 OIDC/SSO). They are documented in **[docs/AUTH.md](docs/AUTH.md)** and
@@ -304,13 +305,14 @@ actually verifying anything).
 | **nextUpdate freshness** | `nextUpdate` is present and not already in the past (stale responder). |
 | **Nonce echo** | A random nonce is sent with the request and the response must echo it back (RFC 8954) — detects replayed/cached responses. Off by default, since many responders don't support nonces. |
 | **Response-time threshold** | The responder's round-trip time is under a configurable limit (ms). Off by default. |
+| **Subject-cert expiry** | The monitored certificate's own `notAfter` is not within a configurable lead time (and not already past) — warns that the certificate itself is nearing expiry, independent of OCSP-response freshness. Off by default. |
 
 Selection works at two levels:
 
 - **Global default** (Settings → *Default verification tests*) applies to every
   responder that doesn't override it. Stored in the `default_tests` setting. The
-  default set is everything *except* **Nonce echo** and **Response-time
-  threshold**, which are opt-in.
+  default set is everything *except* **Nonce echo**, **Response-time
+  threshold**, and **Subject-cert expiry**, which are opt-in.
 - **Per responder** (Add/Edit → *Verification tests*) either inherits the global
   default or pins its own set. Untick **Use the global default set** to choose.
 
@@ -318,6 +320,16 @@ The **Response-time threshold** test reads its limit from the responder's own
 *Response-time threshold (ms)* field, falling back to the global
 *Default response-time threshold* in Settings (`default_response_time_ms`,
 2000 ms out of the box).
+
+The **Subject-cert expiry** test reads its lead time (in days) from the
+responder's own *Certificate expiry lead time (days)* field, falling back to the
+global *Default certificate expiry lead time* in Settings
+(`default_cert_expiry_warn_days`), which is seeded from the
+`OCSPMON_CERT_EXPIRY_WARN_DAYS` environment variable. A lead time of **0**
+(the default) disables the test even when it is selected, so turning it on for an
+existing deployment stays lenient until you set a lead time — for example 21
+means a certificate whose `notAfter` is within 21 days (or already past) fails,
+while anything further out passes.
 
 The dashboard shows a coloured pill per test on each responder's row (green =
 pass, red = fail, grey = skipped), and the overall status reflects only the
@@ -370,8 +382,10 @@ pruned on write, so it can't grow unbounded.
 Responder objects carry a `tests` field: `null` means "inherit the global
 default set", and an array of test keys (e.g. `["cert_status","signature"]`)
 pins that responder's own selection. A `response_time_ms` field (or `null` to
-inherit the global default) sets the limit for the response-time test. The most
-recent per-test outcomes are returned in `last_checks`. The `uptime_kuma_url`
+inherit the global default) sets the limit for the response-time test. A
+`cert_expiry_warn_days` field (or `null` to inherit the global default) sets the
+lead time in days for the subject-cert expiry test. The most recent per-test
+outcomes are returned in `last_checks`. The `uptime_kuma_url`
 field is **masked** in every GET response (both the list and the
 single-responder detail); a boolean `uptime_kuma_url_set` indicates whether one
 is configured. The real value is returned only by `POST

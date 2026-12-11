@@ -6,6 +6,8 @@ entries under **Unreleased** into a dated version section.
 
 ## Unreleased
 
+## v1.3.0 - 2026-12-11
+
 - Persist a per-check response-time time series: a new `samples` table records
   one row on every check (not just on status changes), exposed via
   `GET /api/responders/{id}/response-times` with the same `from`/`to` window

@@ -809,7 +809,8 @@ def run_ocsp_check(cert_pem, issuer_pem, ocsp_uri, enabled_tests=None,
     # 3. Build the request (attaching a nonce only when that test is selected).
     sent_nonce = None
     try:
-        builder = OCSPRequestBuilder().add_certificate(cert, issuer, hashes.SHA1())
+        # OCSP CertID hash algorithm is mandated by RFC 6960; not a security/integrity primitive.
+        builder = OCSPRequestBuilder().add_certificate(cert, issuer, hashes.SHA1())  # nosemgrep # nosec B303
         if "nonce" in enabled_set:
             sent_nonce = os.urandom(16)
             builder = builder.add_extension(x509.OCSPNonce(sent_nonce), critical=False)
@@ -1757,7 +1758,8 @@ def update_history_comment(hid):
         return jsonify({"message": "Nothing to update (send 'comment' and/or 'excluded')."}), 400
     db = get_db()
     params.append(hid)
-    cur = db.execute(f"UPDATE history SET {', '.join(sets)} WHERE id=?", params)
+    # SET fragments are hardcoded column names (comment=?, excluded=?); every value is a bound parameter.
+    cur = db.execute(f"UPDATE history SET {', '.join(sets)} WHERE id=?", params)  # nosec B608
     db.commit()
     if cur.rowcount == 0:
         return jsonify({"message": "Not found"}), 404
@@ -1943,4 +1945,5 @@ if URL_PREFIX:
 
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=PORT)
+    # Dev server only; production serves via gunicorn (see Dockerfile/entrypoint).
+    app.run(host="0.0.0.0", port=PORT)  # nosemgrep # nosec B104

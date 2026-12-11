@@ -56,6 +56,40 @@ jobs:
           python -m pip install --upgrade pip pip-audit
           pip-audit -r requirements.txt -r requirements-dev.txt
 
+  # 2b. Static application security testing (SAST) of our OWN code (pip-audit above
+  #     covers dependencies; this covers the Python we write).
+  #       - Bandit is a BLOCKING gate: it fails the job — and therefore blocks
+  #         merges AND releases — on any medium+ severity/confidence finding.
+  #         Known-benign hits are annotated at the call site with `# nosec <ID>`
+  #         plus a one-line justification; accept a new one the same way, never by
+  #         loosening the threshold here.
+  #       - Semgrep runs in ADVISORY mode: findings are printed in this job's log,
+  #         but `continue-on-error` keeps them from blocking. It adds Flask- and
+  #         secrets-focused rules on top of the repo's CodeQL default setup (which
+  #         owns the Security tab — default setup does not accept third-party SARIF
+  #         uploads, so Semgrep stays log-only here). Promote it to blocking by
+  #         deleting that line once the ruleset is confirmed clean on real runs.
+  sast:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install SAST tools
+        run: |
+          python -m pip install --upgrade pip
+          pip install bandit semgrep
+      - name: Bandit (blocking — fails on medium+ severity/confidence findings)
+        run: bandit -r app/ --severity-level medium --confidence-level medium
+      - name: Semgrep (advisory — prints findings in this log; never blocks)
+        continue-on-error: true
+        run: |
+          semgrep scan \
+            --config p/python --config p/flask --config p/secrets app/
+
   # 3. The image must actually build (base OS + all wheels install cleanly).
   build:
     runs-on: ubuntu-latest
@@ -77,7 +111,7 @@ jobs:
   #    Releases (:latest / :vX.Y.Z) are cut separately and gated on approval; see
   #    release.yml. :edge is for testing, not for production pulls.
   publish-edge:
-    needs: [test, security, build]
+    needs: [test, security, sast, build]
     if: >-
       ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
           github.event_name == 'schedule' }}

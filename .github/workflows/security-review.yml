@@ -1,0 +1,58 @@
+# Claude AI security review — an ADVISORY, PR-only check.
+#
+# This is deliberately NOT part of the release gate (ci.yml): it calls an
+# external API and its output is non-deterministic, so it reviews pull requests
+# and posts findings as comments rather than blocking a merge or release. The
+# deterministic gate (Bandit blocking + Semgrep advisory, in ci.yml) is what
+# guards releases.
+#
+# Setup required to activate: add an `ANTHROPIC_API_KEY` repository secret
+# (Settings → Secrets and variables → Actions). Until then every run skips
+# gracefully with a notice — it never fails a PR.
+#
+# Security notes:
+#   - Triggered on `pull_request` (NOT `pull_request_target`), so GitHub does
+#     not expose the secret to pull requests opened from forks. Those runs find
+#     no key and skip — which is the safe default, because this action is not
+#     hardened against prompt injection and should only run on trusted PRs
+#     (branches pushed to this repo).
+#   - `@main` is the only ref the action publishes; for stricter supply-chain
+#     hygiene it can be pinned to a specific commit SHA later.
+name: Security Review (Claude)
+
+on:
+  pull_request:
+
+permissions:
+  pull-requests: write
+  contents: read
+
+jobs:
+  claude-security-review:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check for API key
+        id: key
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          if [ -n "$ANTHROPIC_API_KEY" ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::ANTHROPIC_API_KEY secret is not set (or this is a fork PR) — skipping the Claude security review. Add the secret in Settings → Secrets and variables → Actions to enable it."
+          fi
+
+      - name: Checkout PR head
+        if: steps.key.outputs.present == 'true'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 2
+
+      - name: Claude security review
+        if: steps.key.outputs.present == 'true'
+        uses: anthropics/claude-code-security-review@main
+        with:
+          comment-pr: true
+          claude-api-key: ${{ secrets.ANTHROPIC_API_KEY }}

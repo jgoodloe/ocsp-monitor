@@ -6,6 +6,8 @@ entries under **Unreleased** into a dated version section.
 
 ## Unreleased
 
+## v1.2.0 - 2026-12-11
+
 - Add authentication: OIDC SSO (authlib, matched on the stable `sub` claim) and
   a local argon2id username/password fallback with a break-glass admin. Signed
   `HttpOnly`/`SameSite=Lax` session cookie; OIDC state + nonce validation;

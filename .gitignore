@@ -13,3 +13,6 @@ data/
 .DS_Store
 .vscode/
 .idea/
+
+# Agent worktrees (ephemeral, created by Claude Code subagents)
+.claude/worktrees/

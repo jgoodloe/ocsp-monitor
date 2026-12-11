@@ -6,6 +6,16 @@ entries under **Unreleased** into a dated version section.
 
 ## Unreleased
 
+- Document how to reach the machine-facing APIs (Prometheus `/metrics`, the
+  bearer-token JSON API, and the public `/api/status` probe) when the app is
+  deployed behind an edge forward-auth proxy such as an authentik outpost, which
+  otherwise bounces non-interactive clients to SSO. Adds
+  [`docs/deploy/edge-auth.md`](docs/deploy/edge-auth.md) with copy-pasteable
+  authentik / nginx / Traefik exemptions and a verification checklist, plus a
+  Reverse-proxy section in the README and a cross-reference in `docs/AUTH.md`.
+  Documentation only — no behaviour change; the endpoints already fail-closed in
+  the app.
+
 ## v1.3.0 - 2026-12-11
 
 - Persist a per-check response-time time series: a new `samples` table records

@@ -253,6 +253,12 @@ by the same auth gate as an **alternative** to a session:
 Authorization: Bearer <token>
 ```
 
+> **Behind an edge SSO / forward-auth proxy?** A proxy that gates every route
+> (e.g. an authentik outpost) will bounce token-bearing requests to the login
+> page before they reach this gate. To let machines through while keeping the
+> browser UI behind SSO, exempt the machine paths at the edge — see
+> **[docs/deploy/edge-auth.md](deploy/edge-auth.md)**.
+
 ### Scopes
 
 | Scope | Allows |

@@ -100,6 +100,7 @@ several certs from the same CA).
 | `MAX_RESPONDERS` | `100` | Maximum responders (0 = unlimited). |
 | `RATE_LIMIT_MUTATE` | `60` | Per-IP create/update/delete/settings requests per minute (0 = off). |
 | `RATE_LIMIT_CHECK` | `20` | Per-IP on-demand check requests per minute (0 = off). |
+| `OCSPMON_METRICS_TOKEN` | *(empty)* | Bearer token required to scrape `/metrics`. When unset, `/metrics` is reachable only in open mode; when set, a matching `Authorization: Bearer <token>` is always required (see [Metrics](#metrics)). |
 
 Authentication adds its own `OCSPMON_*` variables (session secret, local admin,
 OIDC/SSO). They are documented in **[docs/AUTH.md](docs/AUTH.md)** and
@@ -378,6 +379,44 @@ while other query params are preserved — so it works however it was pasted.
 
 State-changing requests (`POST`/`PUT`/`DELETE`) must include an
 `X-Requested-With` header and a JSON body, and are rate-limited per client IP.
+
+## Metrics
+
+A Prometheus/OpenMetrics endpoint is exposed at `<prefix>/metrics` (text
+exposition, content type `text/plain; version=0.0.4`) for Grafana and
+Alertmanager. No extra dependency is pulled in — the format is emitted directly.
+
+| Metric | Type | Labels | Meaning |
+|---|---|---|---|
+| `ocspmon_responder_up` | gauge | `responder`, `alias` | `1` when the last check status is `Valid`, else `0`. |
+| `ocspmon_responder_enabled` | gauge | `responder`, `alias` | `1` when the monitor is enabled, else `0`. |
+| `ocspmon_response_time_ms` | gauge | `responder`, `alias` | Round-trip time of the last OCSP check (ms); omitted until first measured. |
+| `ocspmon_last_check_age_seconds` | gauge | `responder`, `alias` | Seconds since the responder was last checked; omitted until the first run. |
+| `ocspmon_responders_total` | gauge | — | Number of configured responders. |
+| `ocspmon_responders_enabled` | gauge | — | Number of enabled responders. |
+
+Labels are kept to the responder `id` and `alias` only (no high-cardinality
+labels). Alert on, for example, `ocspmon_responder_up == 0` or a large
+`ocspmon_last_check_age_seconds` (the scheduler is stalled or a check is stuck).
+
+**Access is fail-closed.** Set `OCSPMON_METRICS_TOKEN` to a random secret and
+have the scraper send it as `Authorization: Bearer <token>`; the comparison is
+constant-time. When the token is set it is **always** required (even in open
+mode). When it is **not** set, `/metrics` is reachable only if the app is
+running in open mode (`OCSPMON_ALLOW_OPEN_MODE=true`); with user authentication
+enforced and no token configured, `/metrics` is denied. This gate is dedicated
+to metrics and independent of the user-auth / session layer.
+
+```yaml
+# prometheus.yml
+scrape_configs:
+  - job_name: ocsp-monitor
+    metrics_path: /metrics        # add your URL_PREFIX if you set one
+    authorization:
+      credentials: "<OCSPMON_METRICS_TOKEN>"
+    static_configs:
+      - targets: ["ocsp-monitor:8080"]
+```
 
 ## Data & backup
 

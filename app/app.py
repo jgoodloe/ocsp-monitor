@@ -1518,6 +1518,119 @@ def api_status():
         return jsonify({"status": "error", "database": "unavailable"}), 500
 
 
+# ---- Prometheus metrics ---- #
+# OpenMetrics / Prometheus text exposition, hand-rolled (no prometheus_client
+# dependency). Access control lives in the auth gate (see auth._require_auth /
+# auth.metrics_access_allowed): fail-closed behind an optional dedicated bearer
+# token OCSPMON_METRICS_TOKEN, public only in open mode when no token is set.
+_METRICS_CONTENT_TYPE = "text/plain; version=0.0.4; charset=utf-8"
+
+
+def _metric_label_escape(value):
+    """Escape a label value per the Prometheus/OpenMetrics text format:
+    backslash, double-quote and newline. Keeps alias values (operator-supplied)
+    from breaking the exposition. Labels are id/alias only — no high cardinality."""
+    return (
+        str(value)
+        .replace("\\", "\\\\")
+        .replace("\n", "\\n")
+        .replace('"', '\\"')
+    )
+
+
+def _fmt_number(value):
+    """Render a number for exposition: ints bare, floats trimmed, as Prometheus
+    expects a plain decimal sample value."""
+    if isinstance(value, bool):
+        return "1" if value else "0"
+    if isinstance(value, int):
+        return str(value)
+    f = float(value)
+    if f.is_integer():
+        return str(int(f))
+    return repr(f)
+
+
+def render_metrics(rows, now):
+    """Build the OpenMetrics text body from responder rows and a reference time.
+
+    Pure (no DB / clock access) so it is directly unit-testable. `rows` are
+    sqlite Rows (or any mapping) from the responders table; `now` is an aware
+    UTC datetime used for the last-check age.
+    """
+    total = len(rows)
+    enabled_count = sum(1 for r in rows if r["enabled"])
+
+    lines = []
+
+    def block(name, mtype, help_text):
+        lines.append(f"# HELP {name} {help_text}")
+        lines.append(f"# TYPE {name} {mtype}")
+
+    block("ocspmon_responders_total", "gauge",
+          "Total number of configured OCSP responders.")
+    lines.append(f"ocspmon_responders_total {_fmt_number(total)}")
+
+    block("ocspmon_responders_enabled", "gauge",
+          "Number of OCSP responders currently enabled.")
+    lines.append(f"ocspmon_responders_enabled {_fmt_number(enabled_count)}")
+
+    def labels(row):
+        return (f'responder="{_metric_label_escape(row["id"])}",'
+                f'alias="{_metric_label_escape(row["cert_alias"])}"')
+
+    block("ocspmon_responder_up", "gauge",
+          "Responder health: 1 when the last check status is Valid, else 0.")
+    for r in rows:
+        up = 1 if r["status"] == "Valid" else 0
+        lines.append(f"ocspmon_responder_up{{{labels(r)}}} {up}")
+
+    block("ocspmon_responder_enabled", "gauge",
+          "Whether the responder monitor is enabled (1) or disabled (0).")
+    for r in rows:
+        lines.append(f"ocspmon_responder_enabled{{{labels(r)}}} "
+                     f"{1 if r['enabled'] else 0}")
+
+    block("ocspmon_response_time_ms", "gauge",
+          "Round-trip time of the responder's last OCSP check, in milliseconds.")
+    for r in rows:
+        rt = r["response_ms"]
+        if rt is None:
+            continue
+        lines.append(f"ocspmon_response_time_ms{{{labels(r)}}} {_fmt_number(rt)}")
+
+    block("ocspmon_last_check_age_seconds", "gauge",
+          "Seconds since the responder was last checked.")
+    for r in rows:
+        ts = _parse_ts(r["last_run"])
+        if ts is None:
+            continue
+        age = (now - ts).total_seconds()
+        if age < 0:
+            age = 0.0
+        lines.append(f"ocspmon_last_check_age_seconds{{{labels(r)}}} "
+                     f"{_fmt_number(round(age, 3))}")
+
+    # OpenMetrics text ends with a trailing newline.
+    return "\n".join(lines) + "\n"
+
+
+@app.route("/metrics")
+def metrics():
+    """Prometheus/OpenMetrics exposition for Grafana / Alertmanager. Access is
+    enforced by the auth gate before this handler runs."""
+    db = get_db()
+    rows = db.execute(
+        "SELECT id, cert_alias, status, response_ms, last_run, enabled "
+        "FROM responders ORDER BY id"
+    ).fetchall()
+    body = render_metrics(rows, datetime.now(timezone.utc))
+    resp = app.make_response(body)
+    resp.headers["Content-Type"] = _METRICS_CONTENT_TYPE
+    resp.headers["Cache-Control"] = "no-store, max-age=0"
+    return resp
+
+
 # ---- Responders CRUD ---- #
 @app.route("/api/responders", methods=["GET"])
 def list_responders():

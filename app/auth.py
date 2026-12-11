@@ -111,6 +111,14 @@ def allow_open_mode():
     return _env_bool("OCSPMON_ALLOW_OPEN_MODE", False)
 
 
+def metrics_token():
+    """Dedicated bearer token for the Prometheus ``/metrics`` endpoint.
+
+    Independent of the user-auth layer so a scraper can be granted metrics
+    access without a session. Read live (no cache) like the rest of config."""
+    return _env("OCSPMON_METRICS_TOKEN").strip()
+
+
 def oidc_issuer():
     return _env("OCSPMON_OIDC_ISSUER").strip()
 
@@ -364,6 +372,46 @@ _PUBLIC_PATHS = {
 }
 
 
+def _bearer_token():
+    """Extract the presented bearer token from the Authorization header, or None.
+
+    Only the ``Bearer`` scheme is accepted (case-insensitively on the scheme)."""
+    header = request.headers.get("Authorization", "")
+    scheme, _, value = header.partition(" ")
+    if scheme.lower() != "bearer":
+        return None
+    value = value.strip()
+    return value or None
+
+
+def _metrics_denied():
+    """401 for an unauthorized ``/metrics`` request (plain text, not JSON: the
+    scraper speaks the exposition format, and this advertises how to authenticate)."""
+    return (
+        "Unauthorized\n", 401,
+        {"WWW-Authenticate": 'Bearer realm="metrics"',
+         "Content-Type": "text/plain; charset=utf-8"},
+    )
+
+
+def metrics_access_allowed():
+    """Fail-closed access decision for the ``/metrics`` endpoint, independent of
+    the session-auth layer.
+
+      * If ``OCSPMON_METRICS_TOKEN`` is set, a matching ``Authorization: Bearer``
+        token is required (constant-time compare) — in every mode.
+      * If no token is set, metrics are public ONLY when the app runs in open
+        mode (no user auth configured); otherwise access is denied.
+
+    Returns True when the request may proceed to the metrics route."""
+    token = metrics_token()
+    if token:
+        presented = _bearer_token()
+        return presented is not None and secrets.compare_digest(presented, token)
+    # No dedicated token configured: public only in open mode, else fail closed.
+    return not auth_active()
+
+
 def init_app(app, *, get_db, raw_db, now_iso):
     """Install authentication on the Flask app. Called once at import time.
 
@@ -418,6 +466,12 @@ def _register_routes(app):
     # ---- enforcement -------------------------------------------------------
     @app.before_request
     def _require_auth():
+        # /metrics has its own fail-closed gate (a dedicated scraper token),
+        # evaluated before the user-auth logic so it works in open mode too and
+        # never rides on the session-auth layer. It is deliberately NOT in
+        # _PUBLIC_PATHS, which would leak metrics unconditionally.
+        if request.path == "/metrics":
+            return None if metrics_access_allowed() else _metrics_denied()
         if not auth_active():
             return None  # open mode: anonymous full access (opt-in only)
         path = request.path

@@ -63,15 +63,16 @@ jobs:
   #         Known-benign hits are annotated at the call site with `# nosec <ID>`
   #         plus a one-line justification; accept a new one the same way, never by
   #         loosening the threshold here.
-  #       - Semgrep runs in ADVISORY mode: findings are uploaded to the Security
-  #         tab and printed in the log, but `continue-on-error` keeps them from
-  #         blocking. Promote it to blocking by deleting that line once the
-  #         ruleset is confirmed clean on real runs.
+  #       - Semgrep runs in ADVISORY mode: findings are printed in this job's log,
+  #         but `continue-on-error` keeps them from blocking. It adds Flask- and
+  #         secrets-focused rules on top of the repo's CodeQL default setup (which
+  #         owns the Security tab — default setup does not accept third-party SARIF
+  #         uploads, so Semgrep stays log-only here). Promote it to blocking by
+  #         deleting that line once the ruleset is confirmed clean on real runs.
   sast:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      security-events: write # upload Semgrep SARIF to the Security tab
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -83,19 +84,11 @@ jobs:
           pip install bandit semgrep
       - name: Bandit (blocking — fails on medium+ severity/confidence findings)
         run: bandit -r app/ --severity-level medium --confidence-level medium
-      - name: Semgrep (advisory — never blocks; results go to the Security tab)
+      - name: Semgrep (advisory — prints findings in this log; never blocks)
         continue-on-error: true
         run: |
           semgrep scan \
-            --config p/python --config p/flask --config p/secrets \
-            --sarif --output semgrep.sarif app/
-      - name: Upload Semgrep results to the Security tab
-        if: always()
-        continue-on-error: true
-        uses: github/codeql-action/upload-sarif@v3
-        with:
-          sarif_file: semgrep.sarif
-          category: semgrep
+            --config p/python --config p/flask --config p/secrets app/
 
   # 3. The image must actually build (base OS + all wheels install cleanly).
   build:

@@ -6,6 +6,16 @@ entries under **Unreleased** into a dated version section.
 
 ## Unreleased
 
+- Add pluggable notification channels (email/SMTP and a generic JSON webhook)
+  alongside the existing Uptime Kuma push. Alerts fire on status **transitions**
+  with **flap suppression**: a "down" alert only after
+  `OCSPMON_ALERT_FAILURE_THRESHOLD` (default 3) consecutive failing checks, and a
+  single recovery notice. Configured via `OCSPMON_*` env vars and a safe no-op
+  until configured. Email uses stdlib `smtplib` (no new dependency); the webhook
+  URL is egress-checked (SSRF policy) and masked in logs, and SMTP credentials
+  are read from the environment only and never logged. Adds additive
+  `alert_failures` / `alert_active` columns to the `responders` table.
+
 ## v1.2.0 - 2026-12-11
 
 - Add authentication: OIDC SSO (authlib, matched on the stable `sub` claim) and

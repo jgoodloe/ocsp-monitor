@@ -21,12 +21,15 @@ import sys
 import json
 import base64
 import socket
+import ssl
+import smtplib
 import ipaddress
 import sqlite3
 import threading
 import time
 import logging
 from contextlib import closing
+from email.message import EmailMessage
 import re
 from datetime import datetime, timezone, timedelta
 from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode
@@ -207,6 +210,11 @@ CREATE TABLE IF NOT EXISTS responders (
     response_ms     INTEGER,
     this_update     TEXT,
     next_update     TEXT,
+    -- Notification flap-suppression state: consecutive failing checks seen so
+    -- far, and whether a "down" alert is currently outstanding (so recovery is
+    -- announced exactly once). See compute_alert_transition().
+    alert_failures  INTEGER NOT NULL DEFAULT 0,
+    alert_active    INTEGER NOT NULL DEFAULT 0,
     created_at      TEXT NOT NULL,
     updated_at      TEXT NOT NULL
 );
@@ -297,7 +305,9 @@ def init_db():
             r["name"] for r in db.execute("PRAGMA table_info(responders)").fetchall()
         }
         for col, col_type in (("tests", "TEXT"), ("last_checks", "TEXT"),
-                              ("response_time_ms", "INTEGER")):
+                              ("response_time_ms", "INTEGER"),
+                              ("alert_failures", "INTEGER NOT NULL DEFAULT 0"),
+                              ("alert_active", "INTEGER NOT NULL DEFAULT 0")):
             if col not in existing_cols:
                 db.execute(f"ALTER TABLE responders ADD COLUMN {col} {col_type}")
         hist_cols = {
@@ -934,6 +944,196 @@ def push_to_uptime_kuma(url, status, message, logging_enabled=True):
 
 
 # --------------------------------------------------------------------------- #
+# Pluggable notification channels (email / generic webhook)
+# --------------------------------------------------------------------------- #
+# These fire on status TRANSITIONS, not on every check, and are flap-suppressed:
+# a "down" alert is raised only after OCSPMON_ALERT_FAILURE_THRESHOLD consecutive
+# failing checks, and recovery is announced exactly once. The whole feature is a
+# safe no-op when unconfigured (fail-closed). Config is read live from the
+# environment so nothing here is cached at import time; secrets (SMTP password,
+# any token in the webhook URL) are never logged in plaintext.
+#
+# Env vars (all OCSPMON_*-prefixed):
+#   OCSPMON_ALERT_FAILURE_THRESHOLD  consecutive failing checks before alerting (default 3)
+#   OCSPMON_WEBHOOK_URL              generic webhook endpoint (POST JSON); egress-checked, masked in logs
+#   OCSPMON_SMTP_HOST/_PORT          SMTP server (port default 587)
+#   OCSPMON_SMTP_FROM/_TO            sender and comma-separated recipients
+#   OCSPMON_SMTP_USERNAME/_PASSWORD  optional SMTP auth (password never logged)
+#   OCSPMON_SMTP_USE_TLS             STARTTLS (default true)
+#   OCSPMON_SMTP_USE_SSL             implicit TLS / SMTPS (default false)
+#   OCSPMON_SMTP_TIMEOUT             per-connection timeout, seconds (default 10)
+def _alert_failure_threshold():
+    """Consecutive failing checks required before a 'down' alert fires."""
+    try:
+        n = int(os.environ.get("OCSPMON_ALERT_FAILURE_THRESHOLD", "3"))
+    except (TypeError, ValueError):
+        n = 3
+    return max(1, n)
+
+
+def compute_alert_transition(prev_failures, alert_active, is_failing, threshold):
+    """Pure flap-suppression / transition state machine.
+
+    Tracks a two-state health model (OK vs ALERTING) layered over per-check
+    results. Given the responder's running count of consecutive failing checks,
+    whether a down-alert is already outstanding, whether THIS check failed, and
+    the alert threshold, returns:
+
+        (new_failures, new_alert_active, event)
+
+    where ``event`` is ``"down"`` when the responder has just crossed into a
+    sustained-failure state (``threshold`` consecutive failing checks, announced
+    once), ``"recovery"`` when it returns to Valid after a down-alert, or
+    ``None`` otherwise. A burst of failures shorter than ``threshold`` that then
+    recovers yields no event at all — that is the flap suppression.
+    """
+    if is_failing:
+        new_failures = prev_failures + 1
+        if not alert_active and new_failures >= threshold:
+            return new_failures, True, "down"
+        return new_failures, alert_active, None
+    # Healthy (Valid) check: reset the counter; announce recovery once if we had
+    # previously alerted.
+    if alert_active:
+        return 0, False, "recovery"
+    return 0, False, None
+
+
+def _smtp_config():
+    """Resolve SMTP sink config from the environment, or None if unconfigured.
+
+    Returns None (no-op) unless host, sender and at least one recipient are all
+    set, so a half-configured sink never half-fires.
+    """
+    host = os.environ.get("OCSPMON_SMTP_HOST", "").strip()
+    sender = os.environ.get("OCSPMON_SMTP_FROM", "").strip()
+    recipients = [
+        a.strip() for a in os.environ.get("OCSPMON_SMTP_TO", "").split(",") if a.strip()
+    ]
+    if not host or not sender or not recipients:
+        return None
+    try:
+        port = int(os.environ.get("OCSPMON_SMTP_PORT", "587"))
+    except (TypeError, ValueError):
+        port = 587
+    try:
+        timeout = int(os.environ.get("OCSPMON_SMTP_TIMEOUT", "10"))
+    except (TypeError, ValueError):
+        timeout = 10
+    return {
+        "host": host,
+        "port": port,
+        "from": sender,
+        "to": recipients,
+        "username": os.environ.get("OCSPMON_SMTP_USERNAME", ""),
+        "password": os.environ.get("OCSPMON_SMTP_PASSWORD", ""),
+        "use_tls": _env_bool("OCSPMON_SMTP_USE_TLS", True),
+        "use_ssl": _env_bool("OCSPMON_SMTP_USE_SSL", False),
+        "timeout": max(1, timeout),
+    }
+
+
+def _build_notification(alias, event, previous_status, status, message, timestamp):
+    """Common payload/body builder shared by the sinks."""
+    payload = {
+        "responder": alias,
+        "event": event,                     # "down" | "recovery"
+        "status": status,                   # OCSP status after this check
+        "previous_status": previous_status,  # status before this check
+        "message": message,
+        "timestamp": timestamp,
+    }
+    headline = "recovered" if event == "recovery" else "DOWN"
+    subject = f"[OCSP Monitor] {alias} {headline}"
+    body = (
+        f"Responder: {alias}\n"
+        f"Event: {event}\n"
+        f"Status: {previous_status} -> {status}\n"
+        f"Message: {message}\n"
+        f"Time: {timestamp}\n"
+    )
+    return payload, subject, body
+
+
+def _send_email(cfg, subject, body):
+    """Send one notification email via stdlib smtplib (no new dependency)."""
+    msg = EmailMessage()
+    msg["From"] = cfg["from"]
+    msg["To"] = ", ".join(cfg["to"])
+    msg["Subject"] = subject
+    msg.set_content(body)
+    if cfg["use_ssl"]:
+        context = ssl.create_default_context()
+        smtp = smtplib.SMTP_SSL(cfg["host"], cfg["port"],
+                                timeout=cfg["timeout"], context=context)
+    else:
+        smtp = smtplib.SMTP(cfg["host"], cfg["port"], timeout=cfg["timeout"])
+    with smtp:
+        if cfg["use_tls"] and not cfg["use_ssl"]:
+            smtp.starttls(context=ssl.create_default_context())
+        if cfg["username"] and cfg["password"]:
+            smtp.login(cfg["username"], cfg["password"])
+        smtp.send_message(msg)
+
+
+def _notify_via_webhook(payload):
+    """POST the JSON payload to the configured generic webhook, if any.
+
+    The webhook URL may carry a secret token, so it is subject to the same
+    egress policy as the Kuma push URL and is only ever logged masked.
+    """
+    url = os.environ.get("OCSPMON_WEBHOOK_URL", "").strip()
+    if not url:
+        return
+    try:
+        pin_host, pin_ip = validate_outbound_url(url)
+    except UnsafeURLError as e:
+        log.warning("[Notify] webhook URL blocked by egress policy: %s", e)
+        return
+    try:
+        log.info("[Notify] webhook %s for '%s' (%s -> %s) to %s",
+                 payload["event"], payload["responder"],
+                 payload["previous_status"], payload["status"],
+                 _mask_secret_url(url))
+        _pinned_request(
+            "POST", url, pin_host, pin_ip,
+            json=payload, timeout=5, allow_redirects=False,
+        )
+    except requests.exceptions.RequestException:
+        # Don't log the exception — it can echo the full (token-bearing) URL.
+        log.warning("[Notify] webhook post failed (network error).")
+
+
+def _notify_via_email(subject, body, event, alias):
+    """Send the email notification, if an SMTP sink is configured."""
+    cfg = _smtp_config()
+    if not cfg:
+        return
+    try:
+        _send_email(cfg, subject, body)
+        log.info("[Notify] email %s for '%s' sent to %d recipient(s)",
+                 event, alias, len(cfg["to"]))
+    except (OSError, smtplib.SMTPException) as e:
+        # Log only the exception type — never the message (which could echo the
+        # SMTP host/credentials or recipient addresses).
+        log.warning("[Notify] email send failed (%s).", type(e).__name__)
+
+
+def dispatch_notifications(alias, event, previous_status, status, message, timestamp):
+    """Fan a status-transition out to every configured notification sink.
+
+    Safe no-op when nothing is configured. Each sink is isolated so one
+    unconfigured or failing sink never affects the others or the check itself.
+    """
+    if not event:
+        return
+    payload, subject, body = _build_notification(
+        alias, event, previous_status, status, message, timestamp)
+    _notify_via_webhook(payload)
+    _notify_via_email(subject, body, event, alias)
+
+
+# --------------------------------------------------------------------------- #
 # Worker: run a single responder's check and persist results
 # --------------------------------------------------------------------------- #
 def resolve_tests(db, row):
@@ -984,16 +1184,27 @@ def check_responder(db, row):
     next_run = (now + timedelta(minutes=row["frequency_min"])).isoformat()
     prev_status = row["status"]
 
+    # Notification flap-suppression bookkeeping. Compute the transition from the
+    # status the responder had before this check vs after, carrying the running
+    # consecutive-failure count and outstanding-alert flag on the responder row.
+    keys = row.keys()
+    prev_failures = (row["alert_failures"] or 0) if "alert_failures" in keys else 0
+    prev_alert_active = bool(row["alert_active"]) if "alert_active" in keys else False
+    is_failing = result.status != "Valid"
+    new_failures, new_alert_active, alert_event = compute_alert_transition(
+        prev_failures, prev_alert_active, is_failing, _alert_failure_threshold())
+
     db.execute(
         """UPDATE responders
               SET last_run=?, next_run=?, status=?, last_message=?,
                   response_ms=?, this_update=?, next_update=?, last_checks=?,
-                  updated_at=?
+                  alert_failures=?, alert_active=?, updated_at=?
             WHERE id=?""",
         (
             now.isoformat(), next_run, result.status, result.message,
             result.response_ms, result.this_update, result.next_update,
-            json.dumps(result.checks), now.isoformat(), rid,
+            json.dumps(result.checks), new_failures, int(new_alert_active),
+            now.isoformat(), rid,
         ),
     )
 
@@ -1025,6 +1236,13 @@ def check_responder(db, row):
         log.info("[Worker] '%s' -> %s (%s ms)", alias, result.status, result.response_ms)
 
     push_to_uptime_kuma(row["uptime_kuma_url"], result.status, result.message, kuma_logging)
+
+    # Fire pluggable notification channels only on a flap-suppressed transition
+    # (sustained down / recovery), never on every check. No-op when unconfigured.
+    if alert_event:
+        dispatch_notifications(
+            alias, alert_event, prev_status, result.status,
+            result.message, now.isoformat())
     return result
 
 

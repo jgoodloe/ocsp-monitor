@@ -259,3 +259,181 @@ def test_password_hashing_is_argon2(tmp_path):
     assert mod.auth.verify_password("s3cret", h) is True
     assert mod.auth.verify_password("nope", h) is False
     assert mod.auth.verify_password("x", None) is False
+
+
+# --------------------------------------------------------------------------- #
+# Scoped API tokens (Authorization: Bearer) for non-interactive access
+# --------------------------------------------------------------------------- #
+_RW_TOKEN = "rw-bootstrap-token-value-0123456789abcdef"
+_RO_TOKEN = "ro-bootstrap-token-value-fedcba9876543210"
+
+
+def _token_auth_app(tmp_path, **extra):
+    env = dict(
+        OCSPMON_SESSION_SECRET="test-session-secret-0123456789abcdef",
+        OCSPMON_BOOTSTRAP_ADMIN_USERNAME="admin",
+        OCSPMON_BOOTSTRAP_ADMIN_PASSWORD="correct horse battery staple",
+        OCSPMON_SESSION_COOKIE_SECURE="false",
+        OCSPMON_API_TOKEN=_RW_TOKEN,
+        OCSPMON_API_TOKEN_READONLY=_RO_TOKEN,
+    )
+    env.update(extra)
+    return load_app(tmp_path, **env)
+
+
+def _bearer(token):
+    return {"Authorization": f"Bearer {token}"}
+
+
+def _admin_session(mod):
+    """A test client with an established admin session."""
+    c = client_for(mod)
+    r = c.post(
+        "/api/auth/login",
+        json={"username": "admin", "password": "correct horse battery staple"},
+        headers={"X-Requested-With": "XMLHttpRequest"},
+    )
+    assert r.status_code == 200
+    return c
+
+
+def test_bootstrap_tokens_are_stored_hashed_never_plaintext(tmp_path):
+    mod = _token_auth_app(tmp_path)
+    with closing(mod.raw_db()) as db:
+        rows = db.execute("SELECT name, token_hash, scope FROM api_tokens").fetchall()
+        by_name = {r["name"]: r for r in rows}
+        assert set(by_name) == {"bootstrap", "bootstrap-readonly"}
+        assert by_name["bootstrap"]["scope"] == "readwrite"
+        assert by_name["bootstrap-readonly"]["scope"] == "read"
+        for r in rows:
+            # argon2id hash, and the plaintext never appears in storage.
+            assert r["token_hash"].startswith("$argon2")
+            assert _RW_TOKEN not in r["token_hash"]
+            assert _RO_TOKEN not in r["token_hash"]
+
+
+def test_readwrite_token_authenticates_without_a_session(tmp_path):
+    mod = _token_auth_app(tmp_path)
+    c = client_for(mod)  # no session cookie
+    # GET works...
+    assert c.get("/api/responders", headers=_bearer(_RW_TOKEN)).status_code == 200
+    # ...and a mutating method passes the scope gate (404 = reached handler, not
+    # found — i.e. not blocked by auth/scope).
+    r = c.delete("/api/responders/999999", headers=_bearer(_RW_TOKEN))
+    assert r.status_code == 404
+
+
+def test_readonly_token_allows_reads_but_blocks_writes(tmp_path):
+    mod = _token_auth_app(tmp_path)
+    c = client_for(mod)
+    # Reads (including reports) are allowed.
+    assert c.get("/api/responders", headers=_bearer(_RO_TOKEN)).status_code == 200
+    assert c.get("/api/tests", headers=_bearer(_RO_TOKEN)).status_code == 200
+    assert c.get("/api/reports/uptime", headers=_bearer(_RO_TOKEN)).status_code == 200
+    # Every mutating method is forbidden (403), before the handler runs.
+    assert c.post("/api/responders", json={}, headers=_bearer(_RO_TOKEN)).status_code == 403
+    assert c.put("/api/settings", json={}, headers=_bearer(_RO_TOKEN)).status_code == 403
+    assert c.delete("/api/responders/1", headers=_bearer(_RO_TOKEN)).status_code == 403
+
+
+def test_invalid_token_is_rejected_401(tmp_path):
+    mod = _token_auth_app(tmp_path)
+    c = client_for(mod)
+    r = c.get("/api/responders", headers=_bearer("not-a-real-token"))
+    assert r.status_code == 401
+
+
+def test_bearer_header_never_falls_through_to_session(tmp_path):
+    """A bad bearer token is a failed token-auth attempt — it is 401'd even if a
+    valid session cookie is also present (fail closed on explicit token use)."""
+    mod = _token_auth_app(tmp_path)
+    c = _admin_session(mod)  # has a valid admin session
+    assert c.get("/api/responders").status_code == 200  # session alone: fine
+    assert c.get("/api/responders", headers=_bearer("bogus")).status_code == 401
+
+
+def test_token_auth_disabled_when_no_token_configured(tmp_path):
+    """No OCSPMON_API_TOKEN* set => token auth is inert; any bearer value 401s
+    and the session path is unaffected."""
+    mod = load_app(
+        tmp_path,
+        OCSPMON_SESSION_SECRET="test-session-secret-0123456789abcdef",
+        OCSPMON_BOOTSTRAP_ADMIN_PASSWORD="correct horse battery staple",
+        OCSPMON_SESSION_COOKIE_SECURE="false",
+    )
+    with closing(mod.raw_db()) as db:
+        assert db.execute("SELECT COUNT(*) c FROM api_tokens").fetchone()["c"] == 0
+    c = client_for(mod)
+    assert c.get("/api/responders", headers=_bearer(_RW_TOKEN)).status_code == 401
+
+
+def test_admin_can_create_list_and_revoke_tokens(tmp_path):
+    mod = _token_auth_app(tmp_path)
+    admin = _admin_session(mod)
+    hdr = {"X-Requested-With": "XMLHttpRequest"}
+
+    # Create a read-write token; the plaintext is returned exactly once.
+    r = admin.post("/api/auth/tokens", json={"name": "ci", "scope": "readwrite"}, headers=hdr)
+    assert r.status_code == 201
+    created = r.get_json()
+    token = created["token"]
+    assert token and created["scope"] == "readwrite"
+
+    # It is listed (metadata only — never the secret).
+    listing = admin.get("/api/auth/tokens").get_json()["tokens"]
+    names = {t["name"]: t for t in listing}
+    assert "ci" in names and "token" not in names["ci"]
+
+    # The new token works...
+    user = client_for(mod)
+    assert user.get("/api/responders", headers=_bearer(token)).status_code == 200
+
+    # ...until it is revoked, after which it is 401 (revoked token rejected).
+    tid = created["id"]
+    assert admin.delete(f"/api/auth/tokens/{tid}", headers=hdr).status_code == 204
+    assert user.get("/api/responders", headers=_bearer(token)).status_code == 401
+    # Revoking again is a no-op 404 (already inactive).
+    assert admin.delete(f"/api/auth/tokens/{tid}", headers=hdr).status_code == 404
+
+
+def test_token_management_requires_admin_session_not_a_token(tmp_path):
+    mod = _token_auth_app(tmp_path)
+    # Unauthenticated: 401.
+    anon = client_for(mod)
+    assert anon.get("/api/auth/tokens").status_code == 401
+    # A (read-write) API token cannot manage tokens: current_user() is None for
+    # bearer auth, so the admin-session gate rejects it (401).
+    assert anon.get("/api/auth/tokens", headers=_bearer(_RW_TOKEN)).status_code == 401
+    r = anon.post(
+        "/api/auth/tokens",
+        json={"name": "x", "scope": "read"},
+        headers={**_bearer(_RW_TOKEN), "X-Requested-With": "XMLHttpRequest"},
+    )
+    assert r.status_code == 401
+
+
+def test_bootstrap_token_rotation_and_retirement(tmp_path):
+    """Re-seeding reflects the environment: a rotated value replaces the old one,
+    and unsetting the variable deactivates the row (fail closed)."""
+    mod = _token_auth_app(tmp_path)
+    c = client_for(mod)
+    assert c.get("/api/responders", headers=_bearer(_RW_TOKEN)).status_code == 200
+
+    # Rotate the read-write bootstrap token against the SAME database. Drop the
+    # read-only variable the first load set so the second load sees it unset.
+    db_path = os.environ["DB_PATH"]
+    os.environ.pop("OCSPMON_API_TOKEN_READONLY", None)
+    mod2 = load_app(
+        tmp_path,
+        DB_PATH=db_path,
+        OCSPMON_SESSION_SECRET="test-session-secret-0123456789abcdef",
+        OCSPMON_BOOTSTRAP_ADMIN_PASSWORD="correct horse battery staple",
+        OCSPMON_SESSION_COOKIE_SECURE="false",
+        OCSPMON_API_TOKEN="rotated-rw-token-value-1111111111111111",
+        # OCSPMON_API_TOKEN_READONLY intentionally unset -> retired.
+    )
+    c2 = client_for(mod2)
+    assert c2.get("/api/responders", headers=_bearer("rotated-rw-token-value-1111111111111111")).status_code == 200
+    # Old read-write value no longer valid; the read-only token was retired.
+    assert c2.get("/api/responders", headers=_bearer(_RW_TOKEN)).status_code == 401
+    assert c2.get("/api/responders", headers=_bearer(_RO_TOKEN)).status_code == 401

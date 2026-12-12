@@ -378,7 +378,11 @@ from/to) and, optionally, specific monitors (none selected = all). Three views:
 - **All downtimes** — a single chronological list of every downtime across the
   selected monitors for the period (with the same comment + exclude controls).
 - **Maintenance windows** — define windows (per monitor or for all monitors)
-  whose time is **excluded** from uptime calculations.
+  whose time is **excluded** from uptime calculations. A window also
+  **suppresses alerting**: while a check falls inside an active window, no
+  notification is sent on any channel (email / webhook / Uptime Kuma) and the
+  flap-suppression state is held, so a window ending never triggers a backlog of
+  delayed alerts. The check still runs and its result is recorded as normal.
 
 Uptime is **time-weighted**: each status holds from its change until the next,
 and the percentage is up-time ÷ (up + down) over the window. Three options are

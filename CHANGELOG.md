@@ -6,6 +6,8 @@ entries under **Unreleased** into a dated version section.
 
 ## Unreleased
 
+## v1.5.0 - 2026-12-12
+
 - Surface **uptime / SLA** (#71). The `/metrics` exposition gains a new
   `ocspmon_responder_uptime_ratio` gauge (0–1, labelled by `responder` id +
   `alias`) computed over a trailing window — `OCSPMON_METRICS_UPTIME_WINDOW_HOURS`

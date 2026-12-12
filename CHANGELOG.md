@@ -6,6 +6,20 @@ entries under **Unreleased** into a dated version section.
 
 ## Unreleased
 
+- Add an **opt-in SHA-256 OCSP CertID** per responder (#31). Requests are still
+  built with a SHA-1 CertID by default — the RFC 6960 baseline identifier, which
+  is *not* a security/integrity primitive — so existing responders receive the
+  same request byte-for-byte. A responder may now be set to issue a SHA-256
+  CertID instead via a new nullable `cert_id_hash` column (`sha1`/`sha256`;
+  `NULL` inherits), following the `cert_expiry_warn_days` additive-migration and
+  per-responder-override pattern. A global default (`default_cert_id_hash`,
+  seeded from the new `OCSPMON_CERT_ID_HASH` env var, DB-over-env) sets the value
+  for responders left to inherit. The `cert_id_match` verification compares the
+  response's CertID serial number, which is identical under either hash, so it
+  validates correctly in both cases. Surfaced in the add/edit responder form and
+  Settings (strict-CSP `<select>`, no external assets), with a **SHA-256 CertID**
+  pill on the dashboard for responders that opt in.
+
 ## v1.3.2 - 2026-12-12
 
 - Make the non-secret notification config editable in **Settings → Notifications**

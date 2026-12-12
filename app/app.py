@@ -189,6 +189,27 @@ try:
 except (TypeError, ValueError):
     DEFAULT_CERT_EXPIRY_WARN_DAYS = 0
 
+# Hash algorithm used to build the OCSP CertID (issuerNameHash / issuerKeyHash).
+# RFC 6960 mandates SHA-1 here as the baseline identifier, and it is NOT a
+# security/integrity primitive (it only names which certificate the request is
+# about). SHA-1 therefore stays the DEFAULT so every existing responder keeps
+# receiving the same byte-for-byte request; a responder may opt in to SHA-256.
+# Seeds the global default; thereafter the DB value is authoritative (DB-over-env).
+CERT_ID_HASHES = ("sha1", "sha256")
+
+
+def _normalize_cert_id_hash(value, default="sha1"):
+    """Coerce an arbitrary value to a supported CertID hash name (sha1/sha256).
+
+    Fails closed to `default` (sha1 unless overridden) for anything unknown so a
+    bad env var or stored value can never pick an unsupported algorithm."""
+    name = str(value or "").strip().lower()
+    return name if name in CERT_ID_HASHES else default
+
+
+DEFAULT_CERT_ID_HASH = _normalize_cert_id_hash(
+    os.environ.get("OCSPMON_CERT_ID_HASH", "sha1"))
+
 # Notification config defaults, seeded at import from the OCSPMON_* environment.
 # Like OCSPMON_CERT_EXPIRY_WARN_DAYS, each of these SEEDS a stored default in the
 # `settings` table on first init; thereafter the DB value is authoritative and
@@ -249,6 +270,9 @@ CREATE TABLE IF NOT EXISTS responders (
     tests           TEXT,
     response_time_ms INTEGER,
     cert_expiry_warn_days INTEGER,
+    -- Per-responder OCSP CertID hash ('sha1'/'sha256'); NULL inherits the
+    -- global default (default_cert_id_hash), which seeds to sha1 per RFC 6960.
+    cert_id_hash    TEXT,
     last_checks     TEXT,
     last_run        TEXT,
     next_run        TEXT,
@@ -341,6 +365,10 @@ DEFAULT_SETTINGS = {
     # responder that doesn't set its own. Seeded from OCSPMON_CERT_EXPIRY_WARN_DAYS
     # (0 = disabled).
     "default_cert_expiry_warn_days": str(DEFAULT_CERT_EXPIRY_WARN_DAYS),
+    # Global default OCSP CertID hash ('sha1'/'sha256') for any responder that
+    # doesn't set its own. Seeded from OCSPMON_CERT_ID_HASH; SHA-1 by default
+    # (RFC 6960 baseline) so existing responders are unaffected.
+    "default_cert_id_hash": DEFAULT_CERT_ID_HASH,
     # --- Notification config (issue 58): non-secret targets + threshold, each
     # seeded from its OCSPMON_* env var and thereafter editable in the Settings
     # UI. Secrets (SMTP password/username) are deliberately NOT keys here. ---
@@ -397,6 +425,7 @@ def init_db():
         for col, col_type in (("tests", "TEXT"), ("last_checks", "TEXT"),
                               ("response_time_ms", "INTEGER"),
                               ("cert_expiry_warn_days", "INTEGER"),
+                              ("cert_id_hash", "TEXT"),
                               ("alert_failures", "INTEGER NOT NULL DEFAULT 0"),
                               ("alert_active", "INTEGER NOT NULL DEFAULT 0")):
             if col not in existing_cols:
@@ -754,6 +783,10 @@ def _evaluate_tests(enabled, ocsp_resp, this_update, next_update, issuer, cert,
             add("cert_status", False, "OCSP responder returned status: unknown.")
 
     if "cert_id_match" in enabled:
+        # The CertID serial number is the same value whether the request used a
+        # SHA-1 or SHA-256 CertID (only issuerNameHash/issuerKeyHash are hashed),
+        # so this comparison binds the response to the requested certificate
+        # correctly regardless of the chosen cert_id_hash.
         resp_serial = getattr(ocsp_resp, "serial_number", None)
         if resp_serial is None:
             add("cert_id_match", False, "Response has no CertID serial number.")
@@ -895,7 +928,8 @@ def _compose_message(checks, enabled):
 
 
 def run_ocsp_check(cert_pem, issuer_pem, ocsp_uri, enabled_tests=None,
-                   timeout=OCSP_TIMEOUT, threshold_ms=0, cert_expiry_warn_days=0):
+                   timeout=OCSP_TIMEOUT, threshold_ms=0, cert_expiry_warn_days=0,
+                   cert_id_hash="sha1"):
     """Build a real OCSP request, POST it, parse the response, and evaluate the
     selected verification tests.
 
@@ -964,8 +998,14 @@ def run_ocsp_check(cert_pem, issuer_pem, ocsp_uri, enabled_tests=None,
     # 3. Build the request (attaching a nonce only when that test is selected).
     sent_nonce = None
     try:
-        # OCSP CertID hash algorithm is mandated by RFC 6960; not a security/integrity primitive.
-        builder = OCSPRequestBuilder().add_certificate(cert, issuer, hashes.SHA1())  # nosemgrep # nosec B303
+        # OCSP CertID hash algorithm is mandated by RFC 6960; it is a lookup
+        # identifier for the certificate, not a security/integrity primitive.
+        # SHA-1 is the default so existing responders receive the same request
+        # byte-for-byte; a responder may opt in to a SHA-256 CertID instead.
+        if _normalize_cert_id_hash(cert_id_hash) == "sha256":
+            builder = OCSPRequestBuilder().add_certificate(cert, issuer, hashes.SHA256())
+        else:
+            builder = OCSPRequestBuilder().add_certificate(cert, issuer, hashes.SHA1())  # nosemgrep # nosec B303
         if "nonce" in enabled_set:
             sent_nonce = os.urandom(16)
             builder = builder.add_extension(x509.OCSPNonce(sent_nonce), critical=False)
@@ -1500,6 +1540,16 @@ def resolve_cert_expiry_warn_days(db, row):
         return DEFAULT_CERT_EXPIRY_WARN_DAYS
 
 
+def resolve_cert_id_hash(db, row):
+    """The OCSP CertID hash ('sha1'/'sha256') for this responder: its own if set,
+    otherwise the global default (which seeds to sha1 per RFC 6960)."""
+    own = row["cert_id_hash"] if "cert_id_hash" in row.keys() else None
+    if own:
+        return _normalize_cert_id_hash(own)
+    return _normalize_cert_id_hash(
+        get_setting(db, "default_cert_id_hash", DEFAULT_CERT_ID_HASH))
+
+
 def check_responder(db, row):
     rid = row["id"]
     alias = row["cert_alias"]
@@ -1510,15 +1560,17 @@ def check_responder(db, row):
     enabled_tests = resolve_tests(db, row)
     threshold_ms = resolve_threshold_ms(db, row)
     cert_expiry_warn_days = resolve_cert_expiry_warn_days(db, row)
+    cert_id_hash = resolve_cert_id_hash(db, row)
     if debug:
         log.info("[Worker] checking '%s' (id=%s) uri=%s tests=%s threshold=%sms "
-                 "expiry_lead=%sd",
+                 "expiry_lead=%sd certid=%s",
                  alias, rid, row["ocsp_uri"], ",".join(enabled_tests) or "none",
-                 threshold_ms, cert_expiry_warn_days)
+                 threshold_ms, cert_expiry_warn_days, cert_id_hash)
 
     result = run_ocsp_check(
         row["cert_pem"], row["issuer_pem"], row["ocsp_uri"], enabled_tests,
         threshold_ms=threshold_ms, cert_expiry_warn_days=cert_expiry_warn_days,
+        cert_id_hash=cert_id_hash,
     )
 
     now = datetime.now(timezone.utc)
@@ -2052,6 +2104,9 @@ def responder_to_dict(row, include_pem=True):
         # None means "inherit the global default cert-expiry lead time".
         "cert_expiry_warn_days": (row["cert_expiry_warn_days"]
                                   if "cert_expiry_warn_days" in row.keys() else None),
+        # None/empty means "inherit the global default CertID hash".
+        "cert_id_hash": ((row["cert_id_hash"] or None)
+                         if "cert_id_hash" in row.keys() else None),
         "last_checks": _load_checks(row["last_checks"] if "last_checks" in row.keys() else None),
         "last_run": row["last_run"],
         "next_run": row["next_run"],
@@ -2263,8 +2318,21 @@ def _int_or_none(value):
         return None
 
 
+def _cert_id_hash_or_none(value):
+    """Parse an optional per-responder CertID hash: blank/None/unknown -> None
+    (inherit the global default); otherwise the normalized 'sha1'/'sha256'."""
+    if value is None or str(value).strip() == "":
+        return None
+    name = str(value).strip().lower()
+    return name if name in CERT_ID_HASHES else None
+
+
 def _validate_payload(data, partial=False):
     errors = []
+    if "cert_id_hash" in data:
+        v = data["cert_id_hash"]
+        if v is not None and str(v).strip() != "" and _cert_id_hash_or_none(v) is None:
+            errors.append("cert_id_hash must be one of: sha1, sha256.")
     if not partial or "cert_alias" in data:
         if not (data.get("cert_alias") or "").strip():
             errors.append("cert_alias is required.")
@@ -2295,9 +2363,9 @@ def create_responder():
         """INSERT INTO responders
            (cert_alias, cert_pem, issuer_pem, ocsp_uri, frequency_min,
             enabled, uptime_kuma_url, tests, response_time_ms,
-            cert_expiry_warn_days, next_run, status,
+            cert_expiry_warn_days, cert_id_hash, next_run, status,
             last_message, created_at, updated_at)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (
             data["cert_alias"].strip(),
             data["cert_pem"].strip(),
@@ -2309,6 +2377,7 @@ def create_responder():
             _tests_to_db(data.get("tests")),
             _int_or_none(data.get("response_time_ms")),
             _int_or_none(data.get("cert_expiry_warn_days")),
+            _cert_id_hash_or_none(data.get("cert_id_hash")),
             now,  # schedule an immediate first run
             "Unknown",
             "Configuration created.",
@@ -2356,6 +2425,9 @@ def update_responder(rid):
         "cert_expiry_warn_days": (
             _int_or_none(data["cert_expiry_warn_days"])
             if "cert_expiry_warn_days" in data else row["cert_expiry_warn_days"]),
+        "cert_id_hash": (
+            _cert_id_hash_or_none(data["cert_id_hash"])
+            if "cert_id_hash" in data else row["cert_id_hash"]),
     }
     # Re-check immediately if cert material changed.
     next_run = row["next_run"]
@@ -2365,13 +2437,15 @@ def update_responder(rid):
     db.execute(
         """UPDATE responders SET cert_alias=?, cert_pem=?, issuer_pem=?, ocsp_uri=?,
                frequency_min=?, enabled=?, uptime_kuma_url=?, tests=?,
-               response_time_ms=?, cert_expiry_warn_days=?, next_run=?, updated_at=?
+               response_time_ms=?, cert_expiry_warn_days=?, cert_id_hash=?,
+               next_run=?, updated_at=?
            WHERE id=?""",
         (
             fields["cert_alias"], fields["cert_pem"], fields["issuer_pem"],
             fields["ocsp_uri"], fields["frequency_min"], fields["enabled"],
             fields["uptime_kuma_url"], fields["tests"], fields["response_time_ms"],
-            fields["cert_expiry_warn_days"], next_run, now_iso(), rid,
+            fields["cert_expiry_warn_days"], fields["cert_id_hash"],
+            next_run, now_iso(), rid,
         ),
     )
     # Audit an enable/disable that happened via the edit form.
@@ -2744,6 +2818,9 @@ def _apply_settings(db, data):
         elif k == "default_cert_expiry_warn_days":
             parsed = _int_or_none(v)
             sv = str(max(0, parsed) if parsed is not None else DEFAULT_CERT_EXPIRY_WARN_DAYS)
+        elif k == "default_cert_id_hash":
+            # Fail closed to sha1 for anything unsupported (never store garbage).
+            sv = _normalize_cert_id_hash(v)
         elif k == "alert_failure_threshold":
             parsed = _int_or_none(v)
             sv = str(max(1, parsed) if parsed is not None else DEFAULT_ALERT_FAILURE_THRESHOLD)

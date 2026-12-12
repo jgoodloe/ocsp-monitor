@@ -353,6 +353,12 @@ initial create) is written to an **audit log** with a timestamp, both for the
 trail (`GET /api/responders/{id}/audit`) and so uptime reports can account for
 the periods a monitor was intentionally off.
 
+Administrators can review the whole trail at once from the **Audit** button in
+the toolbar (shown only to admins), which lists recent events across every
+responder, newest first, backed by the admin-only `GET /api/audit` endpoint. The
+trail currently covers responder lifecycle events (create / enable / disable);
+it does not yet record authentication or API-token events.
+
 ## Uptime reports & maintenance windows
 
 Open **Reports** in the toolbar. Pick a time frame (quick ranges or custom
@@ -472,6 +478,7 @@ All endpoints are under `<prefix>/api`:
 | GET | `/api/responders/{id}/history?limit=N` | Status-change history (with `id` + `comment`). |
 | GET | `/api/responders/{id}/response-times` | Per-check response-time series over a `from`/`to` window. |
 | GET | `/api/responders/{id}/audit` | Enable/disable/create audit log. |
+| GET | `/api/audit?limit=N&from=…&to=…` | **Admin only.** Global audit feed across all responders, newest first, with the responder alias joined in. `limit` defaults to 200 and is hard-capped (`OCSPMON_AUDIT_LIMIT_MAX`, default 1000). |
 | PUT | `/api/history/{id}` | Set/clear the `comment` and/or the report `excluded` flag on a status-change row. |
 | GET/POST | `/api/maintenance` | List / create maintenance windows. |
 | DELETE | `/api/maintenance/{id}` | Delete a maintenance window. |

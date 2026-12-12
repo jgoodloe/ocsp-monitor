@@ -6,6 +6,24 @@ entries under **Unreleased** into a dated version section.
 
 ## Unreleased
 
+- Make the non-secret notification config editable in **Settings → Notifications**
+  (#58), instead of being environment-only — consistent with how the Uptime Kuma
+  URL and the test thresholds are already UI-editable. The failure threshold and
+  the non-secret targets (webhook URL and SMTP host/port/from/to/STARTTLS/SMTPS/
+  timeout) now follow the cert-expiry pattern: each `OCSPMON_*` env var **seeds**
+  a stored setting on first start, after which the stored value is authoritative
+  (resolution is DB-over-env; env is the fallback when a row is unset). Secrets
+  stay env-only and are never written to the DB or returned by the API:
+  `OCSPMON_SMTP_PASSWORD` and `OCSPMON_SMTP_USERNAME`, and any token in the
+  webhook URL — the webhook URL is stored but **always masked** in API responses
+  and revealed only through a new CSRF-guarded, admin-only
+  `POST /api/notifications/webhook-url`, mirroring the Kuma push-URL reveal. The
+  SSRF egress checks on the webhook (`validate_outbound_url` + pinned request,
+  redirects disabled) are unchanged. Adds `POST /api/notifications/test`
+  (admin-only, CSRF-guarded) and a **Send test** button that fires a test through
+  every currently-configured channel (Kuma / webhook / email) and reports
+  per-channel success or failure.
+
 ## v1.3.1 - 2026-12-11
 
 - Document how to reach the machine-facing APIs (Prometheus `/metrics`, the

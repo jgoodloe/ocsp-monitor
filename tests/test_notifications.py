@@ -1,5 +1,6 @@
 """Tests for issue 36 (pluggable notification channels): transition detection,
 flap suppression, and the email/webhook sinks' fail-safe/no-op behaviour."""
+import json
 import os
 import importlib.util
 
@@ -273,3 +274,188 @@ def test_email_failure_is_isolated_and_password_not_logged(m, monkeypatch, caplo
         # Must not raise out of dispatch.
         m.dispatch_notifications("r", "recovery", "Error", "Valid", "ok", "t")
     assert "topsecretpw" not in caplog.text
+
+
+# --------------------------------------------------------------------------- #
+# Issue #58: non-secret notification config is UI-editable (DB-over-env), with
+# secrets kept env-only; plus the admin-only "Send test" endpoint.
+# --------------------------------------------------------------------------- #
+def _reset_notify_settings(m):
+    """Restore the seeded notification defaults so the shared module DB stays
+    consistent for other tests."""
+    db = m.raw_db()
+    try:
+        m._apply_settings(db, {
+            "alert_failure_threshold": 3, "webhook_url": "",
+            "smtp_host": "", "smtp_from": "", "smtp_to": "",
+            "smtp_port": 587, "smtp_timeout": 10,
+            "smtp_use_tls": True, "smtp_use_ssl": False,
+        })
+        db.commit()
+    finally:
+        db.close()
+
+
+def test_alert_threshold_db_overrides_env(m):
+    os.environ["OCSPMON_ALERT_FAILURE_THRESHOLD"] = "7"
+    db = m.raw_db()
+    try:
+        m._apply_settings(db, {"alert_failure_threshold": 2})
+        db.commit()
+        # DB value wins over the conflicting env default.
+        assert m.resolve_alert_failure_threshold(db) == 2
+    finally:
+        _reset_notify_settings(m)
+        db.close()
+
+
+def test_setting_env_fallback_when_row_absent(m):
+    os.environ["OCSPMON_ALERT_FAILURE_THRESHOLD"] = "11"
+    db = m.raw_db()
+    try:
+        db.execute("DELETE FROM settings WHERE key='alert_failure_threshold'")
+        db.commit()
+        # No DB row -> falls back to the live env value.
+        assert m.resolve_alert_failure_threshold(db) == 11
+    finally:
+        m._apply_settings(db, {"alert_failure_threshold": 3})
+        db.commit()
+        db.close()
+
+
+def test_resolvers_env_only_when_db_none(m):
+    os.environ["OCSPMON_WEBHOOK_URL"] = "https://hooks.example.com/t/ENVTOKEN"
+    os.environ["OCSPMON_SMTP_HOST"] = "smtp.env.example"
+    os.environ["OCSPMON_SMTP_FROM"] = "mon@env.example"
+    os.environ["OCSPMON_SMTP_TO"] = "ops@env.example"
+    assert m.resolve_webhook_url(None) == "https://hooks.example.com/t/ENVTOKEN"
+    cfg = m.resolve_smtp_config(None)
+    assert cfg is not None and cfg["host"] == "smtp.env.example"
+
+
+def test_webhook_url_db_overrides_env(m):
+    os.environ["OCSPMON_WEBHOOK_URL"] = "https://env.example/t/ENV"
+    db = m.raw_db()
+    try:
+        m._apply_settings(db, {"webhook_url": "https://db.example/t/DB"})
+        db.commit()
+        assert m.resolve_webhook_url(db) == "https://db.example/t/DB"
+    finally:
+        _reset_notify_settings(m)
+        db.close()
+
+
+def test_smtp_config_db_overrides_env_but_secret_stays_env(m):
+    os.environ["OCSPMON_SMTP_HOST"] = "env-smtp.example"
+    os.environ["OCSPMON_SMTP_FROM"] = "env@example"
+    os.environ["OCSPMON_SMTP_TO"] = "envops@example"
+    os.environ["OCSPMON_SMTP_PASSWORD"] = "pw-from-env"
+    db = m.raw_db()
+    try:
+        m._apply_settings(db, {
+            "smtp_host": "db-smtp.example", "smtp_from": "db@example",
+            "smtp_to": "dbops@example", "smtp_port": 2525,
+        })
+        db.commit()
+        cfg = m.resolve_smtp_config(db)
+        assert cfg["host"] == "db-smtp.example"      # DB wins over env
+        assert cfg["from"] == "db@example"
+        assert cfg["to"] == ["dbops@example"]
+        assert cfg["port"] == 2525
+        # The password is a SECRET and is sourced only from the environment.
+        assert cfg["password"] == "pw-from-env"
+    finally:
+        _reset_notify_settings(m)
+        db.close()
+
+
+def test_masked_webhook_is_not_persisted_over_real(m):
+    db = m.raw_db()
+    try:
+        real = "https://hooks.example.com/t/REALTOKEN"
+        m._apply_settings(db, {"webhook_url": real})
+        db.commit()
+        # The UI echoes the MASKED placeholder back on an unchanged save; the
+        # real stored URL must survive.
+        m._apply_settings(db, {"webhook_url": m._mask_secret_url(real)})
+        db.commit()
+        assert m.resolve_webhook_url(db) == real
+    finally:
+        _reset_notify_settings(m)
+        db.close()
+
+
+def test_settings_api_masks_webhook_and_hides_smtp_password(m):
+    os.environ["OCSPMON_SMTP_PASSWORD"] = "supersecretpw"
+    db = m.raw_db()
+    try:
+        m._apply_settings(db, {"webhook_url": "https://hooks.example.com/t/SECRETPATH"})
+        db.commit()
+    finally:
+        db.close()
+    try:
+        client = m.app.test_client()
+        body = client.get("/api/settings").get_json()
+        blob = json.dumps(body)
+        # The webhook URL is masked and the token path never appears in clear.
+        assert "SECRETPATH" not in blob
+        assert "•" in body["webhook_url"]
+        assert body.get("webhook_url_set") is True
+        # The SMTP password is not a settings key and never leaks via the API.
+        assert "supersecretpw" not in blob
+        assert "smtp_password" not in body
+        assert body.get("smtp_password_set") is True
+        # The CSRF-guarded reveal endpoint returns the real value (admin action).
+        rv = client.post("/api/notifications/webhook-url",
+                         headers={"X-Requested-With": "XMLHttpRequest"})
+        assert rv.status_code == 200
+        assert rv.get_json()["webhook_url"] == "https://hooks.example.com/t/SECRETPATH"
+    finally:
+        _reset_notify_settings(m)
+
+
+def test_notifications_test_endpoint_requires_csrf(m):
+    client = m.app.test_client()
+    # No X-Requested-With -> rejected by the shared CSRF guard.
+    r = client.post("/api/notifications/test")
+    assert r.status_code == 403
+
+
+def test_notifications_test_endpoint_reports_per_channel(m, monkeypatch):
+    db = m.raw_db()
+    try:
+        m._apply_settings(db, {
+            "webhook_url": "https://hooks.example.com/t/TESTTOKEN",
+            "smtp_host": "smtp.example.com", "smtp_from": "mon@example.com",
+            "smtp_to": "ops@example.com",
+        })
+        db.commit()
+    finally:
+        db.close()
+
+    class FakeResp:
+        status_code = 200
+
+    monkeypatch.setattr(m, "validate_outbound_url",
+                        lambda url: ("hooks.example.com", "203.0.113.5"))
+    monkeypatch.setattr(m, "_pinned_request", lambda *a, **k: FakeResp())
+    sent = {"email": 0}
+    monkeypatch.setattr(m, "_send_email",
+                        lambda cfg, s, b: sent.__setitem__("email", sent["email"] + 1))
+    try:
+        client = m.app.test_client()
+        r = client.post("/api/notifications/test",
+                        headers={"X-Requested-With": "XMLHttpRequest"})
+        assert r.status_code == 200
+        results = {x["channel"]: x for x in r.get_json()["results"]}
+        assert results["webhook"]["configured"] is True
+        assert results["webhook"]["ok"] is True
+        assert results["email"]["configured"] is True
+        assert results["email"]["ok"] is True
+        assert sent["email"] == 1
+        # No responder has a Kuma push URL in this suite.
+        assert results["kuma"]["configured"] is False
+        # Details must not echo the token-bearing URL.
+        assert "TESTTOKEN" not in json.dumps(r.get_json())
+    finally:
+        _reset_notify_settings(m)

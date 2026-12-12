@@ -22,7 +22,10 @@ per verification test (green = pass, red = fail, grey = skipped):
 
 ![Dashboard](screenshots/dashboard.png)
 
-Each responder's history records status changes over time:
+Each responder's history records status changes over time. The same view also
+plots a **response-time trend chart** (dependency-free inline SVG) of the
+per-check latency series, with a selectable 24-hour / 7-day / 30-day window;
+samples from a non-`Valid` check are highlighted:
 
 ![History](screenshots/history.png)
 
@@ -497,7 +500,8 @@ The response-times endpoint records one sample on **every** check (not just on
 status changes) as `{ts, response_ms, status}`, oldest first, and accepts the
 same `from`/`to` window params (defaulting to the last 30 days). The series is
 capped per responder by `OCSPMON_SAMPLE_LIMIT` (default `HISTORY_LIMIT`) and
-pruned on write, so it can't grow unbounded.
+pruned on write, so it can't grow unbounded. The dashboard's History view
+visualizes this series as an inline-SVG trend chart (see above).
 
 Responder objects carry a `tests` field: `null` means "inherit the global
 default set", and an array of test keys (e.g. `["cert_status","signature"]`)

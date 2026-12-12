@@ -643,11 +643,13 @@ def test_global_audit_shape_newest_first(tmp_path):
 
     rows = c.get("/api/audit").get_json()
     assert isinstance(rows, list) and rows, rows
-    assert set(rows[0]) == {"id", "responder_id", "event", "timestamp", "cert_alias"}
-    # All of our events are for the responder we just created, with its alias.
-    assert {r["event"] for r in rows} >= {"created", "enabled"}
-    assert all(r["responder_id"] == rid for r in rows)
-    assert all(r["cert_alias"] == "audit-shape" for r in rows)
+    assert set(rows[0]) == {"id", "responder_id", "event", "timestamp", "detail", "cert_alias"}
+    # The responder-scoped events are for the responder we just created, with its
+    # alias; the login_success from _login_local has no responder context.
+    responder_rows = [r for r in rows if r["responder_id"] is not None]
+    assert {r["event"] for r in responder_rows} >= {"created", "enabled"}
+    assert all(r["responder_id"] == rid for r in responder_rows)
+    assert all(r["cert_alias"] == "audit-shape" for r in responder_rows)
     # Newest first: timestamps are non-increasing.
     ts = [r["timestamp"] for r in rows]
     assert ts == sorted(ts, reverse=True)
@@ -658,7 +660,8 @@ def test_global_audit_limit_is_bounded(tmp_path):
     value requested."""
     mod = _local_auth_app(tmp_path)
     c = _login_local(client_for(mod))
-    # Two responders -> 4 audit events (created + enabled each).
+    # Two responders -> 4 responder audit events (created + enabled each), plus
+    # the login_success from _login_local.
     _create_responder(c, "audit-a")
     _create_responder(c, "audit-b")
 
@@ -672,3 +675,145 @@ def test_global_audit_limit_is_bounded(tmp_path):
     # much larger limit is requested.
     mod.AUDIT_FEED_LIMIT_MAX = 2
     assert len(c.get("/api/audit?limit=100000").get_json()) == 2
+
+
+# --------------------------------------------------------------------------- #
+# Audit trail coverage for auth / token / settings events (issue #68).
+#
+# Every event with no responder context is stored with NULL responder_id and a
+# `detail` that carries ONLY non-secret context (a subject, key names, a token
+# id/name) — never a password, token plaintext or token hash.
+# --------------------------------------------------------------------------- #
+_CSRF = {"X-Requested-With": "XMLHttpRequest"}
+
+
+def _audit_rows(mod, event=None):
+    """Read audit_events straight from the DB (bypassing the API), optionally
+    filtered to one event name."""
+    with closing(mod.raw_db()) as db:
+        if event is None:
+            rows = db.execute("SELECT * FROM audit_events ORDER BY id").fetchall()
+        else:
+            rows = db.execute(
+                "SELECT * FROM audit_events WHERE event=? ORDER BY id", (event,)
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def _assert_no_secret(rows, *secrets):
+    """No stored detail may contain any of the given secret substrings, nor an
+    argon2 hash marker."""
+    for r in rows:
+        detail = r["detail"] or ""
+        assert "$argon2" not in detail, r
+        for s in secrets:
+            assert s not in detail, (s, r)
+
+
+def test_audit_records_login_success_and_failure(tmp_path):
+    mod = _local_auth_app(tmp_path)
+    c = client_for(mod)
+    _BAD_PW = "definitely-not-the-password"
+    # A failed attempt...
+    assert c.post(
+        "/api/auth/login", json={"username": "admin", "password": _BAD_PW}, headers=_CSRF
+    ).status_code == 401
+    # ...then a success.
+    assert c.post(
+        "/api/auth/login",
+        json={"username": "admin", "password": "correct horse battery staple"},
+        headers=_CSRF,
+    ).status_code == 200
+
+    fails = _audit_rows(mod, "login_failure")
+    oks = _audit_rows(mod, "login_success")
+    assert fails and oks
+    # No responder context for auth events.
+    assert all(r["responder_id"] is None for r in fails + oks)
+    # The subject (local username) is recorded; the password NEVER is.
+    assert any(r["detail"] == "local:admin" for r in oks)
+    assert any(r["detail"] == "local:admin" for r in fails)
+    _assert_no_secret(fails + oks, _BAD_PW, "correct horse battery staple")
+
+
+def test_audit_records_logout(tmp_path):
+    mod = _local_auth_app(tmp_path)
+    c = _login_local(client_for(mod))
+    assert c.post("/api/auth/logout", headers=_CSRF).status_code == 204
+    rows = _audit_rows(mod, "logout")
+    assert rows and all(r["responder_id"] is None for r in rows)
+    assert rows[-1]["detail"] == "local:admin"
+
+
+def test_audit_records_token_create_and_revoke(tmp_path):
+    mod = _token_auth_app(tmp_path)
+    admin = _admin_session(mod)
+
+    r = admin.post("/api/auth/tokens", json={"name": "ci", "scope": "readwrite"}, headers=_CSRF)
+    assert r.status_code == 201
+    created = r.get_json()
+    token, tid = created["token"], created["id"]
+
+    create_rows = _audit_rows(mod, "token_created")
+    assert create_rows and all(r["responder_id"] is None for r in create_rows)
+    # id and name are recorded; the plaintext secret and its hash NEVER are.
+    assert any(f"#{tid}" in (r["detail"] or "") and "ci" in (r["detail"] or "")
+               for r in create_rows)
+    _assert_no_secret(create_rows, token)
+
+    # Revoke.
+    assert admin.delete(f"/api/auth/tokens/{tid}", headers=_CSRF).status_code == 204
+    revoke_rows = _audit_rows(mod, "token_revoked")
+    assert revoke_rows and all(r["responder_id"] is None for r in revoke_rows)
+    assert any(f"#{tid}" in (r["detail"] or "") for r in revoke_rows)
+    _assert_no_secret(revoke_rows, token)
+
+
+def test_audit_records_settings_change_keys_only(tmp_path):
+    mod = _local_auth_app(tmp_path)
+    c = _login_local(client_for(mod))
+
+    secret_url = "https://hooks.example.com/t/SUPER-SECRET-TOKEN"
+    smtp_host = "smtp.internal.example.com"
+    assert c.put(
+        "/api/settings",
+        json={"webhook_url": secret_url, "smtp_host": smtp_host},
+        headers=_CSRF,
+    ).status_code == 200
+
+    rows = _audit_rows(mod, "settings_changed")
+    assert rows and all(r["responder_id"] is None for r in rows)
+    detail = rows[-1]["detail"] or ""
+    # The KEY NAMES are recorded...
+    assert "webhook_url" in detail and "smtp_host" in detail
+    # ...but NEVER the values (the webhook URL may embed a token).
+    _assert_no_secret(rows, "SUPER-SECRET-TOKEN", secret_url, smtp_host)
+
+
+def test_audit_responder_update_and_delete(tmp_path):
+    mod = _local_auth_app(tmp_path)
+    c = _login_local(client_for(mod))
+    rid = _create_responder(c, "audit-mutate")
+
+    # Edit -> 'updated' (responder-scoped).
+    assert c.put(f"/api/responders/{rid}", json={"frequency_min": 42}, headers=_CSRF).status_code == 200
+    updated = _audit_rows(mod, "updated")
+    assert updated and all(r["responder_id"] == rid for r in updated)
+
+    # Delete -> 'deleted' with NULL responder_id (survives the FK cascade).
+    assert c.delete(f"/api/responders/{rid}", headers=_CSRF).status_code == 204
+    deleted = _audit_rows(mod, "deleted")
+    assert deleted and all(r["responder_id"] is None for r in deleted)
+    assert any(f"#{rid}" in (r["detail"] or "") for r in deleted)
+
+
+def test_auth_events_surface_in_global_audit_feed(tmp_path):
+    """NULL-responder auth events appear in GET /api/audit (no UI change needed)."""
+    mod = _local_auth_app(tmp_path)
+    c = _login_local(client_for(mod))
+    rows = c.get("/api/audit").get_json()
+    login_rows = [r for r in rows if r["event"] == "login_success"]
+    assert login_rows
+    # Surfaced with NULL responder_id and a NULL alias (LEFT JOIN), plus detail.
+    assert all(r["responder_id"] is None and r["cert_alias"] is None for r in login_rows)
+    assert any(r["detail"] == "local:admin" for r in login_rows)

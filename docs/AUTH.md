@@ -316,6 +316,17 @@ curl -X DELETE https://host/api/auth/tokens/3 \
 
 A revoked token stops working immediately (next request is `401`).
 
+#### From the dashboard (admin only)
+
+The same create/list/revoke operations are available in the web UI. An admin
+sees an **API tokens** button in the header toolbar (hidden for viewers and in
+open mode); it opens a panel that lists existing tokens (metadata only — the
+secret is never shown for a token that already exists), creates a token from a
+name and scope, and revokes tokens. When a token is created its plaintext is
+shown **once**, with a copy button and a reminder to store it now — it is never
+displayed again. The panel calls the same admin-gated endpoints, so a viewer who
+reaches it anyway is still refused server-side.
+
 ## Configuration reference
 
 | Variable | Default | Purpose |

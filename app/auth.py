@@ -480,10 +480,19 @@ def _login(db, uid):
 _FAILURES = {}
 _MAX_FAILURES = 5
 _WINDOW = 300.0
+# Bound the in-memory failure map so a flood of distinct (ip, username) keys
+# can't grow it without limit (CWE-770). Once it exceeds this, drop every entry
+# whose window has already expired; such entries no longer throttle anything.
+_MAX_FAILURE_KEYS = 10_000
 
 
 def _rate_key(username):
     return f"{request.remote_addr or '?'}:{username}"
+
+
+def _prune_failures(now):
+    for k in [k for k, (_, first) in _FAILURES.items() if (now - first) >= _WINDOW]:
+        _FAILURES.pop(k, None)
 
 
 def _rate_limited(key):
@@ -492,10 +501,13 @@ def _rate_limited(key):
 
 
 def _record_failure(key):
+    now = time.monotonic()
+    if len(_FAILURES) > _MAX_FAILURE_KEYS:
+        _prune_failures(now)
     count, first = _FAILURES.get(key, (0, 0.0))
-    if (time.monotonic() - first) >= _WINDOW:
-        count, first = 0, time.monotonic()
-    _FAILURES[key] = (count + 1, first or time.monotonic())
+    if (now - first) >= _WINDOW:
+        count, first = 0, now
+    _FAILURES[key] = (count + 1, first or now)
 
 
 def _clear_failures(key):

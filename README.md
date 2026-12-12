@@ -103,8 +103,10 @@ several certs from the same CA).
 | `OCSP_ALLOWED_HOSTS` | *(empty)* | Comma-separated hostnames / IPs / CIDRs that bypass the private-range block. |
 | `MAX_PEM_BYTES` | `32768` | Maximum accepted size per PEM field. |
 | `MAX_RESPONDERS` | `100` | Maximum responders (0 = unlimited). |
+| `OCSPMON_MAX_CONTENT_LENGTH` | `16777216` | Hard cap (bytes) on request-body size; larger requests get `413` before any handler reads them. 0 = no cap. The 16 MiB default fits a full export of `MAX_RESPONDERS` responders with PEMs. |
 | `RATE_LIMIT_MUTATE` | `60` | Per-IP create/update/delete/settings requests per minute (0 = off). |
 | `RATE_LIMIT_CHECK` | `20` | Per-IP on-demand check requests per minute (0 = off). |
+| `OCSPMON_HSTS_SECONDS` | `0` | When > 0, sets `Strict-Transport-Security: max-age=<n>; includeSubDomains`. Off by default because TLS normally terminates at a reverse proxy / edge that sets HSTS itself; enable only when the app terminates TLS directly and every subdomain is HTTPS-ready. |
 | `OCSPMON_CERT_EXPIRY_WARN_DAYS` | `0` | Seeds the global default lead time (days) for the **Subject-cert expiry** test. `0` keeps that test lenient (always passes) until a lead time is set in Settings or per responder. |
 | `OCSPMON_CERT_ID_HASH` | `sha1` | **Seeds** the global default OCSP **CertID** hash (`sha1` \| `sha256`) used when building requests. SHA-1 is the RFC 6960 baseline identifier (not a security primitive), so the default is unchanged for existing responders; set a per-responder override or `sha256` only for responders that support it. Unknown values fall back to `sha1`. Editable in Settings; DB-over-env. |
 | `OCSPMON_ALERT_FAILURE_THRESHOLD` | `3` | **Seeds** the consecutive failing checks before a "down" notification fires (flap suppression). Minimum `1`. Editable in Settings; DB-over-env. |

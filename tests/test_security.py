@@ -505,3 +505,85 @@ def test_rate_limit_map_is_bounded(m, monkeypatch):
         m._rate_ok("mutate", 60)
     assert len(m._rl_buckets) <= m._RL_MAX_BUCKETS + 1
     m._rl_buckets.clear()
+
+
+# --------------------------------------------------------------------------- #
+# Hardening batch (v1.5.1)
+# --------------------------------------------------------------------------- #
+import logging as _logging
+
+
+def _load_app_with(tmp_path, **env):
+    """Import app.py fresh against a throwaway DB with extra env (for settings
+    read at import time, e.g. the body-size cap / HSTS)."""
+    os.environ["DATA_DIR"] = str(tmp_path)
+    os.environ["DB_PATH"] = str(tmp_path / "harden.db")
+    os.environ["TRUSTED_PROXY_HOPS"] = "0"
+    os.environ["OCSPMON_ALLOW_OPEN_MODE"] = "true"
+    for k, v in env.items():
+        os.environ[k] = v
+    import importlib.util as _ilu
+    _load_app_with.n = getattr(_load_app_with, "n", 0) + 1
+    spec = _ilu.spec_from_file_location(f"ocsp_harden_{_load_app_with.n}", APP_PATH)
+    mod = _ilu.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    for k in env:  # don't leak into other modules' imports
+        os.environ.pop(k, None)
+    return mod
+
+
+# #2 — global request-body cap (CWE-770): oversized body => 413.
+def test_max_content_length_rejects_oversized_body(tmp_path):
+    mod = _load_app_with(tmp_path, OCSPMON_MAX_CONTENT_LENGTH="1024")
+    assert mod.app.config["MAX_CONTENT_LENGTH"] == 1024
+    mod.app.testing = True
+    c = mod.app.test_client()
+    big = "x" * 4096
+    r = c.post("/api/import", data=big, content_type="application/json",
+               headers={"X-Requested-With": "XMLHttpRequest"})
+    assert r.status_code == 413
+
+
+# #4 — HSTS is opt-in: absent by default, present when configured.
+def test_hsts_absent_by_default(m):
+    r = m.app.test_client().get("/api/status")
+    assert "Strict-Transport-Security" not in r.headers
+
+
+def test_hsts_present_when_configured(tmp_path):
+    mod = _load_app_with(tmp_path, OCSPMON_HSTS_SECONDS="31536000")
+    r = mod.app.test_client().get("/api/status")
+    hsts = r.headers.get("Strict-Transport-Security")
+    assert hsts == "max-age=31536000; includeSubDomains"
+
+
+# #5 — log/CRLF injection (CWE-117): CR/LF in the rendered message is flattened.
+def test_log_crlf_filter_flattens_newlines(m):
+    f = m._NoCRLFLogFilter()
+    rec = _logging.LogRecord("ocsp-monitor", _logging.INFO, __file__, 1,
+                             "alias=%s", ("evil\r\nINFO forged line",), None)
+    assert f.filter(rec) is True
+    out = rec.getMessage()
+    assert "\n" not in out and "\r" not in out
+    assert "\\r\\n" in out and "forged line" in out
+
+
+def test_log_crlf_filter_leaves_clean_message(m):
+    f = m._NoCRLFLogFilter()
+    rec = _logging.LogRecord("ocsp-monitor", _logging.INFO, __file__, 1,
+                             "clean %s", ("value",), None)
+    assert f.filter(rec) is True
+    assert rec.getMessage() == "clean value"
+
+
+# #3 — login-failure map is bounded: expired entries are pruned past the cap.
+def test_login_failure_map_is_bounded(m):
+    a = m.auth
+    a._FAILURES.clear()
+    # first=-1e9 is unconditionally older than the window (robust regardless of
+    # the absolute monotonic clock value on a freshly-booted runner).
+    a._FAILURES.update({f"ip{i}:u": (1, -1e9) for i in range(a._MAX_FAILURE_KEYS + 5)})
+    a._record_failure("fresh:user")  # over the cap => prune expired entries
+    assert len(a._FAILURES) <= 5
+    assert a._FAILURES.get("fresh:user", (0, 0.0))[0] == 1
+    a._FAILURES.clear()

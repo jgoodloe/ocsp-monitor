@@ -72,6 +72,10 @@ HISTORY_LIMIT = int(os.environ.get("HISTORY_LIMIT", "200"))
 # Number of per-check response-time samples retained per responder. Pruned on
 # write so the time series can't grow without bound. 0 = unlimited.
 SAMPLE_LIMIT = int(os.environ.get("OCSPMON_SAMPLE_LIMIT", str(HISTORY_LIMIT)))
+# Global audit feed (GET /api/audit): default page size and a hard upper bound,
+# so the admin feed can't be asked for an unbounded number of rows.
+AUDIT_FEED_LIMIT_DEFAULT = int(os.environ.get("OCSPMON_AUDIT_LIMIT", "200"))
+AUDIT_FEED_LIMIT_MAX = int(os.environ.get("OCSPMON_AUDIT_LIMIT_MAX", "1000"))
 LOG_LEVEL = os.environ.get("LOG_LEVEL", "INFO").upper()
 
 
@@ -2185,6 +2189,57 @@ def responder_audit(rid):
         "SELECT event, timestamp FROM audit_events WHERE responder_id=? "
         "ORDER BY timestamp DESC LIMIT 200",
         (rid,),
+    ).fetchall()
+    return jsonify([dict(r) for r in rows])
+
+
+def _require_admin():
+    """Admin-only gate for a GET that would otherwise pass the global auth gate
+    (which lets any authenticated viewer read). In open mode (no auth configured)
+    the global gate already grants everyone full access, so this is a no-op; when
+    auth is active an admin *session* is required — a viewer or anonymous caller
+    is denied, mirroring the API-token management routes in auth.py."""
+    if not auth.auth_active():
+        return None
+    user = auth.current_user()
+    if user is None:
+        return jsonify({"message": "Authentication required."}), 401
+    if not user["is_admin"]:
+        return jsonify({"message": "Administrator privileges required."}), 403
+    return None
+
+
+@app.route("/api/audit", methods=["GET"])
+def global_audit():
+    """Admin-only global audit feed: responder enable/disable/create events across
+    all responders, newest first, with the responder's current alias joined in.
+
+    Query params: `limit` (default AUDIT_FEED_LIMIT_DEFAULT, hard-capped at
+    AUDIT_FEED_LIMIT_MAX) and optional `from`/`to` ISO timestamps (parsed with
+    the shared `_parse_ts`). All values are bound as SQL parameters."""
+    denied = _require_admin()
+    if denied:
+        return denied
+    db = get_db()
+    try:
+        limit = int(request.args.get("limit", AUDIT_FEED_LIMIT_DEFAULT))
+    except (TypeError, ValueError):
+        limit = AUDIT_FEED_LIMIT_DEFAULT
+    limit = max(1, min(limit, AUDIT_FEED_LIMIT_MAX))
+    # Optional window. Absent bounds use lexicographic sentinels that bracket any
+    # real ISO-8601 UTC timestamp, so the SQL stays a single static, fully
+    # parameterized statement (no dynamic WHERE construction -> no B608 risk).
+    win_start = _parse_ts(request.args.get("from"))
+    win_end = _parse_ts(request.args.get("to"))
+    lo = win_start.isoformat() if win_start else ""      # sorts before any ts
+    hi = win_end.isoformat() if win_end else "~"         # sorts after any digit-led ts
+    rows = db.execute(
+        "SELECT a.id, a.responder_id, a.event, a.timestamp, r.cert_alias "
+        "FROM audit_events a "
+        "LEFT JOIN responders r ON r.id = a.responder_id "
+        "WHERE a.timestamp >= ? AND a.timestamp <= ? "
+        "ORDER BY a.timestamp DESC, a.id DESC LIMIT ?",
+        (lo, hi, limit),
     ).fetchall()
     return jsonify([dict(r) for r in rows])
 

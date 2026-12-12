@@ -596,3 +596,79 @@ def test_bootstrap_token_rotation_and_retirement(tmp_path):
     # Old read-write value no longer valid; the read-only token was retired.
     assert c2.get("/api/responders", headers=_bearer(_RW_TOKEN)).status_code == 401
     assert c2.get("/api/responders", headers=_bearer(_RO_TOKEN)).status_code == 401
+
+
+# --------------------------------------------------------------------------- #
+# Global audit feed (GET /api/audit) — admin-only (issue #60)
+# --------------------------------------------------------------------------- #
+_PEM = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----"
+
+
+def _create_responder(c, alias):
+    """Create a responder as the current session; this records 'created' and
+    'enabled' audit events, giving the global feed something to return."""
+    r = c.post(
+        "/api/responders",
+        json={"cert_alias": alias, "cert_pem": _PEM, "issuer_pem": _PEM},
+        headers={"X-Requested-With": "XMLHttpRequest"},
+    )
+    assert r.status_code == 201, r.data
+    return r.get_json()["id"]
+
+
+def test_global_audit_requires_admin(tmp_path):
+    """Anonymous -> 401, logged-in viewer -> 403, admin -> 200."""
+    # Anonymous.
+    anon_mod = _local_auth_app(tmp_path)
+    assert client_for(anon_mod).get("/api/audit").status_code == 401
+
+    # Viewer (demoted break-glass admin).
+    viewer_mod = _make_viewer_app(tmp_path)
+    vc = _login_local(client_for(viewer_mod))
+    assert vc.get("/api/auth/me").get_json()["role"] == "viewer"
+    assert vc.get("/api/audit").status_code == 403
+
+    # Admin.
+    admin_mod = _local_auth_app(tmp_path)
+    ac = _login_local(client_for(admin_mod))
+    assert ac.get("/api/audit").status_code == 200
+
+
+def test_global_audit_shape_newest_first(tmp_path):
+    """The feed returns the expected fields, joins the responder alias, and is
+    ordered newest-first."""
+    mod = _local_auth_app(tmp_path)
+    c = _login_local(client_for(mod))
+    rid = _create_responder(c, "audit-shape")
+
+    rows = c.get("/api/audit").get_json()
+    assert isinstance(rows, list) and rows, rows
+    assert set(rows[0]) == {"id", "responder_id", "event", "timestamp", "cert_alias"}
+    # All of our events are for the responder we just created, with its alias.
+    assert {r["event"] for r in rows} >= {"created", "enabled"}
+    assert all(r["responder_id"] == rid for r in rows)
+    assert all(r["cert_alias"] == "audit-shape" for r in rows)
+    # Newest first: timestamps are non-increasing.
+    ts = [r["timestamp"] for r in rows]
+    assert ts == sorted(ts, reverse=True)
+
+
+def test_global_audit_limit_is_bounded(tmp_path):
+    """`limit` is honoured, clamped to >= 1, and hard-capped regardless of the
+    value requested."""
+    mod = _local_auth_app(tmp_path)
+    c = _login_local(client_for(mod))
+    # Two responders -> 4 audit events (created + enabled each).
+    _create_responder(c, "audit-a")
+    _create_responder(c, "audit-b")
+
+    # Explicit small limit is honoured.
+    assert len(c.get("/api/audit?limit=1").get_json()) == 1
+    # Non-positive / garbage limits fall back to a sane value (>= 1), never error.
+    assert len(c.get("/api/audit?limit=0").get_json()) == 1
+    assert c.get("/api/audit?limit=abc").status_code == 200
+
+    # Hard cap: shrink it and confirm the response never exceeds it even when a
+    # much larger limit is requested.
+    mod.AUDIT_FEED_LIMIT_MAX = 2
+    assert len(c.get("/api/audit?limit=100000").get_json()) == 2

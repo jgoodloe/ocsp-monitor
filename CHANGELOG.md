@@ -6,6 +6,18 @@ entries under **Unreleased** into a dated version section.
 
 ## Unreleased
 
+- Add an **admin-only global audit view** (#60). A new `GET /api/audit` endpoint
+  returns the audit trail across all responders, newest first, with the
+  responder alias joined in; it takes a bounded `limit` (default 200, hard-capped
+  via `OCSPMON_AUDIT_LIMIT_MAX`, default 1000) and optional `from`/`to` window
+  params (parsed with the shared timestamp parser, fully parameterized SQL). The
+  endpoint is gated to administrators (viewers and anonymous callers are denied);
+  the existing per-responder `GET /api/responders/{id}/audit` is unchanged. The
+  UI gains an **Audit** button, shown only to admins (gated via `/api/auth/me`),
+  that lists recent events with timestamp, event and responder alias. The trail
+  currently covers responder create/enable/disable events; auth and token events
+  are not yet recorded.
+
 ## v1.3.1 - 2026-12-11
 
 - Document how to reach the machine-facing APIs (Prometheus `/metrics`, the

@@ -22,7 +22,10 @@ per verification test (green = pass, red = fail, grey = skipped):
 
 ![Dashboard](screenshots/dashboard.png)
 
-Each responder's history records status changes over time:
+Each responder's history records status changes over time. The same view also
+plots a **response-time trend chart** (dependency-free inline SVG) of the
+per-check latency series, with a selectable 24-hour / 7-day / 30-day window;
+samples from a non-`Valid` check are highlighted:
 
 ![History](screenshots/history.png)
 
@@ -101,17 +104,17 @@ several certs from the same CA).
 | `RATE_LIMIT_MUTATE` | `60` | Per-IP create/update/delete/settings requests per minute (0 = off). |
 | `RATE_LIMIT_CHECK` | `20` | Per-IP on-demand check requests per minute (0 = off). |
 | `OCSPMON_CERT_EXPIRY_WARN_DAYS` | `0` | Seeds the global default lead time (days) for the **Subject-cert expiry** test. `0` keeps that test lenient (always passes) until a lead time is set in Settings or per responder. |
-| `OCSPMON_ALERT_FAILURE_THRESHOLD` | `3` | Consecutive failing checks before a "down" notification fires (flap suppression). Minimum `1`. |
-| `OCSPMON_WEBHOOK_URL` | *(empty)* | Generic webhook endpoint; a JSON transition payload is POSTed here. Egress-checked and masked in logs (may carry a token). Empty = off. |
-| `OCSPMON_SMTP_HOST` | *(empty)* | SMTP server for email notifications. Email sink is off unless host, `_FROM` and `_TO` are all set. |
-| `OCSPMON_SMTP_PORT` | `587` | SMTP server port. |
-| `OCSPMON_SMTP_FROM` | *(empty)* | Envelope/From address for notification emails. |
-| `OCSPMON_SMTP_TO` | *(empty)* | Comma-separated recipient addresses. |
-| `OCSPMON_SMTP_USERNAME` | *(empty)* | Optional SMTP auth username. |
-| `OCSPMON_SMTP_PASSWORD` | *(empty)* | Optional SMTP auth password. Read from env only; never logged or returned by the API. |
-| `OCSPMON_SMTP_USE_TLS` | `true` | Use STARTTLS on the connection. |
-| `OCSPMON_SMTP_USE_SSL` | `false` | Use implicit TLS (SMTPS). Mutually exclusive with STARTTLS. |
-| `OCSPMON_SMTP_TIMEOUT` | `10` | Per-connection SMTP timeout (seconds). |
+| `OCSPMON_ALERT_FAILURE_THRESHOLD` | `3` | **Seeds** the consecutive failing checks before a "down" notification fires (flap suppression). Minimum `1`. Editable in Settings; DB-over-env. |
+| `OCSPMON_WEBHOOK_URL` | *(empty)* | **Seeds** the generic webhook endpoint; a JSON transition payload is POSTed here. Egress-checked and masked in logs **and in API responses** (may carry a token; handled like the Uptime Kuma push URL — revealed only via a CSRF-guarded admin endpoint). Editable in Settings; empty = off. |
+| `OCSPMON_SMTP_HOST` | *(empty)* | **Seeds** the SMTP server for email notifications. Email sink is off unless host, `_FROM` and `_TO` are all set. Editable in Settings. |
+| `OCSPMON_SMTP_PORT` | `587` | **Seeds** the SMTP server port. Editable in Settings. |
+| `OCSPMON_SMTP_FROM` | *(empty)* | **Seeds** the Envelope/From address for notification emails. Editable in Settings. |
+| `OCSPMON_SMTP_TO` | *(empty)* | **Seeds** the comma-separated recipient addresses. Editable in Settings. |
+| `OCSPMON_SMTP_USERNAME` | *(empty)* | Optional SMTP auth username. **Secret: env-only**, never stored or returned by the API. |
+| `OCSPMON_SMTP_PASSWORD` | *(empty)* | Optional SMTP auth password. **Secret: env-only**, never logged, stored, or returned by the API. |
+| `OCSPMON_SMTP_USE_TLS` | `true` | **Seeds** use of STARTTLS on the connection. Editable in Settings. |
+| `OCSPMON_SMTP_USE_SSL` | `false` | **Seeds** use of implicit TLS (SMTPS). Mutually exclusive with STARTTLS. Editable in Settings. |
+| `OCSPMON_SMTP_TIMEOUT` | `10` | **Seeds** the per-connection SMTP timeout (seconds). Editable in Settings. |
 | `OCSPMON_METRICS_TOKEN` | *(empty)* | Bearer token required to scrape `/metrics`. When unset, `/metrics` is reachable only in open mode; when set, a matching `Authorization: Bearer <token>` is always required (see [Metrics](#metrics)). |
 
 Authentication adds its own `OCSPMON_*` variables (session secret, local admin,
@@ -179,21 +182,37 @@ fetches the app makes.
 ## Notifications
 
 Besides the passive Uptime Kuma push, the monitor can send **email** and/or
-**generic webhook** notifications. They are configured purely via `OCSPMON_*`
-environment variables (see the table above) and are a **safe no-op until
-configured** — leave them unset and nothing fires.
+**generic webhook** notifications. They are a **safe no-op until configured** —
+leave everything unset and nothing fires.
+
+**Configuring from the UI.** The non-secret notification config —
+failure threshold, webhook URL, and SMTP host/port/from/to/STARTTLS/SMTPS/timeout
+— is editable in **Settings → Notifications**, consistent with the rest of the
+app. Each `OCSPMON_*` environment variable **seeds** the matching stored setting
+on first start (exactly like `OCSPMON_CERT_EXPIRY_WARN_DAYS` seeds the cert-expiry
+lead time); thereafter the stored value is authoritative and resolution is
+**DB-over-env** (the DB setting wins; env is only the fallback when no row exists
+yet). Secrets stay in the environment: `OCSPMON_SMTP_PASSWORD` and
+`OCSPMON_SMTP_USERNAME` are never written to the DB or returned by the API, and
+the webhook URL (which may embed a token) is stored but **always masked** in API
+responses — revealed only through a CSRF-guarded, admin-only endpoint, exactly as
+the Uptime Kuma push URL is handled. A **Send test** button in Settings fires a
+test through every currently-configured channel (Kuma / webhook / email) and
+reports per-channel success or failure.
 
 Key behaviours:
 
 - **Transitions, not every check.** Alerts fire when a responder's health
   _changes_ — into a sustained failure, or back to healthy — computed from the
   status it had before each check vs after. A steady state is silent.
-- **Flap suppression.** A "down" alert is raised only after
-  `OCSPMON_ALERT_FAILURE_THRESHOLD` (default `3`) *consecutive* failing checks,
+- **Flap suppression.** A "down" alert is raised only after the configured
+  failure threshold (the `alert_failure_threshold` setting, seeded from
+  `OCSPMON_ALERT_FAILURE_THRESHOLD`, default `3`) *consecutive* failing checks,
   and recovery is announced **exactly once**. A short blip shorter than the
   threshold that then recovers produces no noise at all. (A failing check is any
   status that isn't `Valid`: `Revoked`, `Unknown`, or `Error`.)
-- **Webhook.** When `OCSPMON_WEBHOOK_URL` is set, a JSON body is `POST`ed on each
+- **Webhook.** When a webhook URL is configured (the `webhook_url` setting,
+  seeded from `OCSPMON_WEBHOOK_URL`), a JSON body is `POST`ed on each
   transition:
 
   ```json
@@ -210,12 +229,14 @@ Key behaviours:
   `event` is `"down"` or `"recovery"`. The webhook URL is treated as
   secret-bearing: it goes through the same SSRF egress policy as the Kuma push
   URL (scheme check, private/loopback/metadata block, DNS-rebinding pin, no
-  redirects) and is only ever logged **masked**.
-- **Email (SMTP).** When `OCSPMON_SMTP_HOST`, `OCSPMON_SMTP_FROM` and
-  `OCSPMON_SMTP_TO` are all set, a plain-text email is sent per transition using
-  the Python standard library (`smtplib` — no extra dependency). STARTTLS is on
-  by default (`OCSPMON_SMTP_USE_TLS`); set `OCSPMON_SMTP_USE_SSL=true` for
-  implicit TLS. Credentials come from the environment only and are never logged.
+  redirects) and is only ever logged — and returned by the API — **masked**.
+- **Email (SMTP).** When the SMTP host, from and to are all configured (seeded
+  from `OCSPMON_SMTP_HOST` / `_FROM` / `_TO`), a plain-text email is sent per
+  transition using the Python standard library (`smtplib` — no extra
+  dependency). STARTTLS is on by default (`smtp_use_tls`); enable `smtp_use_ssl`
+  for implicit TLS. The SMTP **username and password are secrets**: they come
+  from the environment only (`OCSPMON_SMTP_USERNAME` / `OCSPMON_SMTP_PASSWORD`),
+  are never stored or returned by the API, and are never logged.
 
 Each sink is isolated: a misconfigured or unreachable webhook/SMTP server is
 logged and swallowed — it never breaks a check or blocks the other sink.
@@ -334,6 +355,12 @@ disabled monitor is skipped by the scheduler. Every enable/disable (and the
 initial create) is written to an **audit log** with a timestamp, both for the
 trail (`GET /api/responders/{id}/audit`) and so uptime reports can account for
 the periods a monitor was intentionally off.
+
+Administrators can review the whole trail at once from the **Audit** button in
+the toolbar (shown only to admins), which lists recent events across every
+responder, newest first, backed by the admin-only `GET /api/audit` endpoint. The
+trail currently covers responder lifecycle events (create / enable / disable);
+it does not yet record authentication or API-token events.
 
 ## Uptime reports & maintenance windows
 
@@ -454,6 +481,7 @@ All endpoints are under `<prefix>/api`:
 | GET | `/api/responders/{id}/history?limit=N` | Status-change history (with `id` + `comment`). |
 | GET | `/api/responders/{id}/response-times` | Per-check response-time series over a `from`/`to` window. |
 | GET | `/api/responders/{id}/audit` | Enable/disable/create audit log. |
+| GET | `/api/audit?limit=N&from=…&to=…` | **Admin only.** Global audit feed across all responders, newest first, with the responder alias joined in. `limit` defaults to 200 and is hard-capped (`OCSPMON_AUDIT_LIMIT_MAX`, default 1000). |
 | PUT | `/api/history/{id}` | Set/clear the `comment` and/or the report `excluded` flag on a status-change row. |
 | GET/POST | `/api/maintenance` | List / create maintenance windows. |
 | DELETE | `/api/maintenance/{id}` | Delete a maintenance window. |
@@ -472,7 +500,8 @@ The response-times endpoint records one sample on **every** check (not just on
 status changes) as `{ts, response_ms, status}`, oldest first, and accepts the
 same `from`/`to` window params (defaulting to the last 30 days). The series is
 capped per responder by `OCSPMON_SAMPLE_LIMIT` (default `HISTORY_LIMIT`) and
-pruned on write, so it can't grow unbounded.
+pruned on write, so it can't grow unbounded. The dashboard's History view
+visualizes this series as an inline-SVG trend chart (see above).
 
 Responder objects carry a `tests` field: `null` means "inherit the global
 default set", and an array of test keys (e.g. `["cert_status","signature"]`)
@@ -520,7 +549,9 @@ Seed them from the environment (`OCSPMON_API_TOKEN` read-write,
 | DELETE | `/api/auth/tokens/{id}` | Revoke a token. |
 
 The management endpoints require an **admin session** (a bearer token cannot
-manage tokens). An invalid or revoked token is rejected with `401`.
+manage tokens). An invalid or revoked token is rejected with `401`. Admins can
+also create, list and revoke tokens from the **API tokens** panel in the
+dashboard header (the plaintext is shown once, at creation).
 
 ## Metrics
 

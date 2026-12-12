@@ -72,11 +72,24 @@ HISTORY_LIMIT = int(os.environ.get("HISTORY_LIMIT", "200"))
 # Number of per-check response-time samples retained per responder. Pruned on
 # write so the time series can't grow without bound. 0 = unlimited.
 SAMPLE_LIMIT = int(os.environ.get("OCSPMON_SAMPLE_LIMIT", str(HISTORY_LIMIT)))
+# Global audit feed (GET /api/audit): default page size and a hard upper bound,
+# so the admin feed can't be asked for an unbounded number of rows.
+AUDIT_FEED_LIMIT_DEFAULT = int(os.environ.get("OCSPMON_AUDIT_LIMIT", "200"))
+AUDIT_FEED_LIMIT_MAX = int(os.environ.get("OCSPMON_AUDIT_LIMIT_MAX", "1000"))
 LOG_LEVEL = os.environ.get("LOG_LEVEL", "INFO").upper()
 
 
 def _env_bool(name, default):
     return os.environ.get(name, str(default)).strip().lower() in ("1", "true", "yes", "on")
+
+
+def _env_int(name, default, minimum=None):
+    """Parse an OCSPMON_* integer env var; garbage/unset -> default."""
+    try:
+        v = int(os.environ.get(name, str(default)))
+    except (TypeError, ValueError):
+        v = default
+    return max(minimum, v) if minimum is not None else v
 
 
 # --- SSRF egress controls --------------------------------------------------- #
@@ -175,6 +188,25 @@ try:
         0, int(os.environ.get("OCSPMON_CERT_EXPIRY_WARN_DAYS", "0")))
 except (TypeError, ValueError):
     DEFAULT_CERT_EXPIRY_WARN_DAYS = 0
+
+# Notification config defaults, seeded at import from the OCSPMON_* environment.
+# Like OCSPMON_CERT_EXPIRY_WARN_DAYS, each of these SEEDS a stored default in the
+# `settings` table on first init; thereafter the DB value is authoritative and
+# the non-secret ones are editable from the Settings UI (DB-over-env precedence,
+# with the live env as the fallback when a row is absent). The two SECRETS stay
+# env-only and are never seeded, stored, logged, or returned by the API:
+# OCSPMON_SMTP_PASSWORD and OCSPMON_SMTP_USERNAME. The webhook URL may embed a
+# token, so it is handled like the Uptime Kuma push URL: stored but ALWAYS masked
+# in API responses, revealed only through a CSRF-guarded admin endpoint.
+DEFAULT_ALERT_FAILURE_THRESHOLD = _env_int("OCSPMON_ALERT_FAILURE_THRESHOLD", 3, minimum=1)
+DEFAULT_WEBHOOK_URL = os.environ.get("OCSPMON_WEBHOOK_URL", "").strip()
+DEFAULT_SMTP_HOST = os.environ.get("OCSPMON_SMTP_HOST", "").strip()
+DEFAULT_SMTP_PORT = _env_int("OCSPMON_SMTP_PORT", 587, minimum=1)
+DEFAULT_SMTP_FROM = os.environ.get("OCSPMON_SMTP_FROM", "").strip()
+DEFAULT_SMTP_TO = os.environ.get("OCSPMON_SMTP_TO", "").strip()
+DEFAULT_SMTP_USE_TLS = _env_bool("OCSPMON_SMTP_USE_TLS", True)
+DEFAULT_SMTP_USE_SSL = _env_bool("OCSPMON_SMTP_USE_SSL", False)
+DEFAULT_SMTP_TIMEOUT = _env_int("OCSPMON_SMTP_TIMEOUT", 10, minimum=1)
 
 
 def parse_tests(value):
@@ -309,7 +341,32 @@ DEFAULT_SETTINGS = {
     # responder that doesn't set its own. Seeded from OCSPMON_CERT_EXPIRY_WARN_DAYS
     # (0 = disabled).
     "default_cert_expiry_warn_days": str(DEFAULT_CERT_EXPIRY_WARN_DAYS),
+    # --- Notification config (issue 58): non-secret targets + threshold, each
+    # seeded from its OCSPMON_* env var and thereafter editable in the Settings
+    # UI. Secrets (SMTP password/username) are deliberately NOT keys here. ---
+    # Consecutive failing checks before a "down" alert fires.
+    "alert_failure_threshold": str(DEFAULT_ALERT_FAILURE_THRESHOLD),
+    # Generic webhook endpoint (POST JSON). May carry a token, so it is stored
+    # but ALWAYS masked in API responses (see get_settings / reveal_webhook_url).
+    "webhook_url": DEFAULT_WEBHOOK_URL,
+    # SMTP sink (non-secret parts only; password/username stay env-only).
+    "smtp_host": DEFAULT_SMTP_HOST,
+    "smtp_port": str(DEFAULT_SMTP_PORT),
+    "smtp_from": DEFAULT_SMTP_FROM,
+    "smtp_to": DEFAULT_SMTP_TO,
+    "smtp_use_tls": "true" if DEFAULT_SMTP_USE_TLS else "false",
+    "smtp_use_ssl": "true" if DEFAULT_SMTP_USE_SSL else "false",
+    "smtp_timeout": str(DEFAULT_SMTP_TIMEOUT),
 }
+
+# Non-secret notification setting keys that the Settings UI may edit. Kept
+# explicit so the whole group can be enumerated (e.g. docs/tests) without
+# accidentally sweeping in unrelated keys.
+NOTIFY_SETTING_KEYS = (
+    "alert_failure_threshold", "webhook_url",
+    "smtp_host", "smtp_port", "smtp_from", "smtp_to",
+    "smtp_use_tls", "smtp_use_ssl", "smtp_timeout",
+)
 
 
 def get_db():
@@ -1036,28 +1093,51 @@ def push_to_uptime_kuma(url, status, message, logging_enabled=True):
 # Pluggable notification channels (email / generic webhook)
 # --------------------------------------------------------------------------- #
 # These fire on status TRANSITIONS, not on every check, and are flap-suppressed:
-# a "down" alert is raised only after OCSPMON_ALERT_FAILURE_THRESHOLD consecutive
+# a "down" alert is raised only after `alert_failure_threshold` consecutive
 # failing checks, and recovery is announced exactly once. The whole feature is a
-# safe no-op when unconfigured (fail-closed). Config is read live from the
-# environment so nothing here is cached at import time; secrets (SMTP password,
-# any token in the webhook URL) are never logged in plaintext.
+# safe no-op when unconfigured (fail-closed). Config resolves DB-over-env: each
+# OCSPMON_* env var SEEDS a stored default in the `settings` table, after which
+# the (non-secret) targets are editable from the Settings UI and the DB value
+# wins; when a row is absent the live env value is the fallback. Secrets (SMTP
+# password/username, any token in the webhook URL) are never logged in plaintext
+# and never returned unmasked by the API.
 #
-# Env vars (all OCSPMON_*-prefixed):
-#   OCSPMON_ALERT_FAILURE_THRESHOLD  consecutive failing checks before alerting (default 3)
-#   OCSPMON_WEBHOOK_URL              generic webhook endpoint (POST JSON); egress-checked, masked in logs
-#   OCSPMON_SMTP_HOST/_PORT          SMTP server (port default 587)
-#   OCSPMON_SMTP_FROM/_TO            sender and comma-separated recipients
-#   OCSPMON_SMTP_USERNAME/_PASSWORD  optional SMTP auth (password never logged)
-#   OCSPMON_SMTP_USE_TLS             STARTTLS (default true)
-#   OCSPMON_SMTP_USE_SSL             implicit TLS / SMTPS (default false)
-#   OCSPMON_SMTP_TIMEOUT             per-connection timeout, seconds (default 10)
+# Env vars (all OCSPMON_*-prefixed) — those marked [UI] now SEED editable settings:
+#   OCSPMON_ALERT_FAILURE_THRESHOLD  consecutive failing checks before alerting (default 3) [UI]
+#   OCSPMON_WEBHOOK_URL              generic webhook endpoint (POST JSON); egress-checked, masked [UI]
+#   OCSPMON_SMTP_HOST/_PORT          SMTP server (port default 587) [UI]
+#   OCSPMON_SMTP_FROM/_TO            sender and comma-separated recipients [UI]
+#   OCSPMON_SMTP_USE_TLS             STARTTLS (default true) [UI]
+#   OCSPMON_SMTP_USE_SSL             implicit TLS / SMTPS (default false) [UI]
+#   OCSPMON_SMTP_TIMEOUT             per-connection timeout, seconds (default 10) [UI]
+#   OCSPMON_SMTP_USERNAME/_PASSWORD  optional SMTP auth — SECRET, env-only, never stored
 def _alert_failure_threshold():
-    """Consecutive failing checks required before a 'down' alert fires."""
+    """Env-only consecutive-failure threshold (fallback when there is no DB)."""
+    return _env_int("OCSPMON_ALERT_FAILURE_THRESHOLD", 3, minimum=1)
+
+
+def resolve_alert_failure_threshold(db=None):
+    """Consecutive failing checks before a 'down' alert fires.
+
+    DB setting (seeded from OCSPMON_ALERT_FAILURE_THRESHOLD, then UI-editable)
+    overrides the env default; db=None resolves env-only.
+    """
+    env_default = _alert_failure_threshold()
+    if db is None:
+        return env_default
     try:
-        n = int(os.environ.get("OCSPMON_ALERT_FAILURE_THRESHOLD", "3"))
+        return max(1, int(get_setting(db, "alert_failure_threshold", str(env_default))))
     except (TypeError, ValueError):
-        n = 3
-    return max(1, n)
+        return env_default
+
+
+def resolve_webhook_url(db=None):
+    """The generic webhook URL. DB setting overrides the env default; db=None
+    (or a missing row) falls back to the live OCSPMON_WEBHOOK_URL."""
+    env_default = os.environ.get("OCSPMON_WEBHOOK_URL", "").strip()
+    if db is None:
+        return env_default
+    return (get_setting(db, "webhook_url", env_default) or "").strip()
 
 
 def compute_alert_transition(prev_failures, alert_active, is_failing, threshold):
@@ -1122,6 +1202,52 @@ def _smtp_config():
     }
 
 
+def resolve_smtp_config(db=None):
+    """Resolve the SMTP sink config DB-over-env, or None if unconfigured.
+
+    The non-secret parts (host/port/from/to/use_tls/use_ssl/timeout) are read
+    from the `settings` table (seeded from the OCSPMON_SMTP_* env, then
+    UI-editable); the DB value wins, with the live env as the fallback when a
+    row is absent. The SECRETS — username and password — are ALWAYS read from
+    the environment only and are never stored. Returns None unless host, sender
+    and at least one recipient are all set, so a half-configured sink never
+    half-fires. db=None resolves env-only (for callers without a DB).
+    """
+    if db is None:
+        return _smtp_config()
+    host = (get_setting(db, "smtp_host", DEFAULT_SMTP_HOST) or "").strip()
+    sender = (get_setting(db, "smtp_from", DEFAULT_SMTP_FROM) or "").strip()
+    recipients = [
+        a.strip()
+        for a in (get_setting(db, "smtp_to", DEFAULT_SMTP_TO) or "").split(",")
+        if a.strip()
+    ]
+    if not host or not sender or not recipients:
+        return None
+    try:
+        port = int(get_setting(db, "smtp_port", str(DEFAULT_SMTP_PORT)))
+    except (TypeError, ValueError):
+        port = DEFAULT_SMTP_PORT
+    try:
+        timeout = int(get_setting(db, "smtp_timeout", str(DEFAULT_SMTP_TIMEOUT)))
+    except (TypeError, ValueError):
+        timeout = DEFAULT_SMTP_TIMEOUT
+    return {
+        "host": host,
+        "port": max(1, port),
+        "from": sender,
+        "to": recipients,
+        # Secrets: env-only, never sourced from the DB.
+        "username": os.environ.get("OCSPMON_SMTP_USERNAME", ""),
+        "password": os.environ.get("OCSPMON_SMTP_PASSWORD", ""),
+        "use_tls": get_setting(db, "smtp_use_tls",
+                               "true" if DEFAULT_SMTP_USE_TLS else "false") == "true",
+        "use_ssl": get_setting(db, "smtp_use_ssl",
+                               "true" if DEFAULT_SMTP_USE_SSL else "false") == "true",
+        "timeout": max(1, timeout),
+    }
+
+
 def _build_notification(alias, event, previous_status, status, message, timestamp):
     """Common payload/body builder shared by the sinks."""
     payload = {
@@ -1165,13 +1291,14 @@ def _send_email(cfg, subject, body):
         smtp.send_message(msg)
 
 
-def _notify_via_webhook(payload):
+def _notify_via_webhook(payload, db=None):
     """POST the JSON payload to the configured generic webhook, if any.
 
-    The webhook URL may carry a secret token, so it is subject to the same
+    The webhook URL resolves DB-over-env (seeded from OCSPMON_WEBHOOK_URL, then
+    UI-editable). It may carry a secret token, so it is subject to the same
     egress policy as the Kuma push URL and is only ever logged masked.
     """
-    url = os.environ.get("OCSPMON_WEBHOOK_URL", "").strip()
+    url = resolve_webhook_url(db)
     if not url:
         return
     try:
@@ -1193,9 +1320,9 @@ def _notify_via_webhook(payload):
         log.warning("[Notify] webhook post failed (network error).")
 
 
-def _notify_via_email(subject, body, event, alias):
+def _notify_via_email(subject, body, event, alias, db=None):
     """Send the email notification, if an SMTP sink is configured."""
-    cfg = _smtp_config()
+    cfg = resolve_smtp_config(db)
     if not cfg:
         return
     try:
@@ -1208,9 +1335,12 @@ def _notify_via_email(subject, body, event, alias):
         log.warning("[Notify] email send failed (%s).", type(e).__name__)
 
 
-def dispatch_notifications(alias, event, previous_status, status, message, timestamp):
+def dispatch_notifications(alias, event, previous_status, status, message,
+                           timestamp, db=None):
     """Fan a status-transition out to every configured notification sink.
 
+    Config resolves DB-over-env when `db` is given (the worker passes its
+    connection); db=None keeps the env-only behaviour for callers without one.
     Safe no-op when nothing is configured. Each sink is isolated so one
     unconfigured or failing sink never affects the others or the check itself.
     """
@@ -1218,8 +1348,111 @@ def dispatch_notifications(alias, event, previous_status, status, message, times
         return
     payload, subject, body = _build_notification(
         alias, event, previous_status, status, message, timestamp)
-    _notify_via_webhook(payload)
-    _notify_via_email(subject, body, event, alias)
+    _notify_via_webhook(payload, db)
+    _notify_via_email(subject, body, event, alias, db)
+
+
+# --------------------------------------------------------------------------- #
+# On-demand "send test" across the currently-configured channels. Each result
+# is {channel, configured, ok, detail}: `configured` is whether the channel has
+# any config, `ok` is True/False once an attempt is made (None when skipped),
+# and `detail` is a short, SECRET-FREE status string safe to return to the UI.
+# --------------------------------------------------------------------------- #
+def _test_webhook_payload():
+    return {
+        "responder": "(test)",
+        "event": "test",
+        "status": "Valid",
+        "previous_status": "Valid",
+        "message": "OCSP Monitor test notification",
+        "timestamp": now_iso(),
+    }
+
+
+def _send_test_webhook(db):
+    url = resolve_webhook_url(db)
+    if not url:
+        return {"channel": "webhook", "configured": False, "ok": None,
+                "detail": "not configured"}
+    try:
+        pin_host, pin_ip = validate_outbound_url(url)
+    except UnsafeURLError as e:
+        # The egress message names scheme/IP but never the token-bearing path.
+        return {"channel": "webhook", "configured": True, "ok": False,
+                "detail": f"blocked by egress policy: {e}"}
+    try:
+        resp = _pinned_request(
+            "POST", url, pin_host, pin_ip,
+            json=_test_webhook_payload(), timeout=5, allow_redirects=False,
+        )
+        ok = 200 <= resp.status_code < 300
+        return {"channel": "webhook", "configured": True, "ok": ok,
+                "detail": f"HTTP {resp.status_code}"}
+    except requests.exceptions.RequestException:
+        # Never include the exception — it can echo the full (token-bearing) URL.
+        return {"channel": "webhook", "configured": True, "ok": False,
+                "detail": "network error"}
+
+
+def _send_test_email(db):
+    cfg = resolve_smtp_config(db)
+    if not cfg:
+        return {"channel": "email", "configured": False, "ok": None,
+                "detail": "not configured"}
+    try:
+        _send_email(cfg, "[OCSP Monitor] Test notification",
+                    "This is a test notification from OCSP Monitor.\n")
+        return {"channel": "email", "configured": True, "ok": True,
+                "detail": f"sent to {len(cfg['to'])} recipient(s)"}
+    except (OSError, smtplib.SMTPException) as e:
+        # Exception TYPE only — the message could echo host/credentials/recipients.
+        return {"channel": "email", "configured": True, "ok": False,
+                "detail": type(e).__name__}
+
+
+def _push_kuma_test(url):
+    """Send one benign ('up') labelled test push; return True on 2xx."""
+    url = normalize_kuma_url(url)
+    if not url:
+        return False
+    try:
+        pin_host, pin_ip = validate_outbound_url(url)
+    except UnsafeURLError:
+        return False
+    try:
+        resp = _pinned_request(
+            "GET", url, pin_host, pin_ip,
+            params={"status": "up", "msg": "OCSP Monitor test notification",
+                    "ping": ""},
+            timeout=5, allow_redirects=False,
+        )
+        return 200 <= resp.status_code < 300
+    except requests.exceptions.RequestException:
+        return False
+
+
+def _send_test_kuma(db):
+    """Uptime Kuma is per-responder, so test every distinct configured push URL
+    with a benign 'up' heartbeat (never a 'down', so no monitor is falsely
+    alerted)."""
+    rows = db.execute(
+        "SELECT DISTINCT uptime_kuma_url FROM responders "
+        "WHERE uptime_kuma_url IS NOT NULL AND uptime_kuma_url != ''"
+    ).fetchall()
+    urls = {normalize_kuma_url(r["uptime_kuma_url"]) for r in rows}
+    urls.discard("")
+    if not urls:
+        return {"channel": "kuma", "configured": False, "ok": None,
+                "detail": "no responder has a push URL"}
+    ok_count = sum(1 for u in urls if _push_kuma_test(u))
+    return {"channel": "kuma", "configured": True, "ok": ok_count == len(urls),
+            "detail": f"{ok_count}/{len(urls)} push URL(s) reachable"}
+
+
+def send_test_notifications(db):
+    """Send a test through each currently-configured channel; return a list of
+    per-channel {channel, configured, ok, detail} results (secret-free)."""
+    return [_send_test_kuma(db), _send_test_webhook(db), _send_test_email(db)]
 
 
 # --------------------------------------------------------------------------- #
@@ -1300,7 +1533,8 @@ def check_responder(db, row):
     prev_alert_active = bool(row["alert_active"]) if "alert_active" in keys else False
     is_failing = result.status != "Valid"
     new_failures, new_alert_active, alert_event = compute_alert_transition(
-        prev_failures, prev_alert_active, is_failing, _alert_failure_threshold())
+        prev_failures, prev_alert_active, is_failing,
+        resolve_alert_failure_threshold(db))
 
     db.execute(
         """UPDATE responders
@@ -1354,7 +1588,7 @@ def check_responder(db, row):
     if alert_event:
         dispatch_notifications(
             alias, alert_event, prev_status, result.status,
-            result.message, now.isoformat())
+            result.message, now.isoformat(), db=db)
     return result
 
 
@@ -2189,6 +2423,57 @@ def responder_audit(rid):
     return jsonify([dict(r) for r in rows])
 
 
+def _require_admin():
+    """Admin-only gate for a GET that would otherwise pass the global auth gate
+    (which lets any authenticated viewer read). In open mode (no auth configured)
+    the global gate already grants everyone full access, so this is a no-op; when
+    auth is active an admin *session* is required — a viewer or anonymous caller
+    is denied, mirroring the API-token management routes in auth.py."""
+    if not auth.auth_active():
+        return None
+    user = auth.current_user()
+    if user is None:
+        return jsonify({"message": "Authentication required."}), 401
+    if not user["is_admin"]:
+        return jsonify({"message": "Administrator privileges required."}), 403
+    return None
+
+
+@app.route("/api/audit", methods=["GET"])
+def global_audit():
+    """Admin-only global audit feed: responder enable/disable/create events across
+    all responders, newest first, with the responder's current alias joined in.
+
+    Query params: `limit` (default AUDIT_FEED_LIMIT_DEFAULT, hard-capped at
+    AUDIT_FEED_LIMIT_MAX) and optional `from`/`to` ISO timestamps (parsed with
+    the shared `_parse_ts`). All values are bound as SQL parameters."""
+    denied = _require_admin()
+    if denied:
+        return denied
+    db = get_db()
+    try:
+        limit = int(request.args.get("limit", AUDIT_FEED_LIMIT_DEFAULT))
+    except (TypeError, ValueError):
+        limit = AUDIT_FEED_LIMIT_DEFAULT
+    limit = max(1, min(limit, AUDIT_FEED_LIMIT_MAX))
+    # Optional window. Absent bounds use lexicographic sentinels that bracket any
+    # real ISO-8601 UTC timestamp, so the SQL stays a single static, fully
+    # parameterized statement (no dynamic WHERE construction -> no B608 risk).
+    win_start = _parse_ts(request.args.get("from"))
+    win_end = _parse_ts(request.args.get("to"))
+    lo = win_start.isoformat() if win_start else ""      # sorts before any ts
+    hi = win_end.isoformat() if win_end else "~"         # sorts after any digit-led ts
+    rows = db.execute(
+        "SELECT a.id, a.responder_id, a.event, a.timestamp, r.cert_alias "
+        "FROM audit_events a "
+        "LEFT JOIN responders r ON r.id = a.responder_id "
+        "WHERE a.timestamp >= ? AND a.timestamp <= ? "
+        "ORDER BY a.timestamp DESC, a.id DESC LIMIT ?",
+        (lo, hi, limit),
+    ).fetchall()
+    return jsonify([dict(r) for r in rows])
+
+
 @app.route("/api/responders/<int:rid>", methods=["DELETE"])
 def delete_responder(rid):
     db = get_db()
@@ -2426,8 +2711,19 @@ def get_settings():
         v = r["value"]
         if r["key"] == "default_tests":
             out[r["key"]] = parse_tests(v) or []
+        elif r["key"] == "webhook_url":
+            # The webhook URL may embed a token, so it is ALWAYS masked here (as
+            # the Kuma push URL is in responder_to_dict) — never returned in
+            # clear by any GET. The edit form reveals it on demand via the
+            # CSRF-guarded POST reveal endpoint (see reveal_webhook_url).
+            out["webhook_url"] = _mask_secret_url(v)
+            out["webhook_url_set"] = bool((v or "").strip())
         else:
             out[r["key"]] = (v == "true") if v in ("true", "false") else v
+    # Surface (never the values of) the env-only SMTP secrets so the UI can show
+    # "configured via environment" without rendering the secret itself.
+    out["smtp_password_set"] = bool(os.environ.get("OCSPMON_SMTP_PASSWORD", "").strip())
+    out["smtp_username_set"] = bool(os.environ.get("OCSPMON_SMTP_USERNAME", "").strip())
     return jsonify(out)
 
 
@@ -2448,6 +2744,22 @@ def _apply_settings(db, data):
         elif k == "default_cert_expiry_warn_days":
             parsed = _int_or_none(v)
             sv = str(max(0, parsed) if parsed is not None else DEFAULT_CERT_EXPIRY_WARN_DAYS)
+        elif k == "alert_failure_threshold":
+            parsed = _int_or_none(v)
+            sv = str(max(1, parsed) if parsed is not None else DEFAULT_ALERT_FAILURE_THRESHOLD)
+        elif k == "smtp_port":
+            parsed = _int_or_none(v)
+            sv = str(max(1, parsed) if parsed is not None else DEFAULT_SMTP_PORT)
+        elif k == "smtp_timeout":
+            parsed = _int_or_none(v)
+            sv = str(max(1, parsed) if parsed is not None else DEFAULT_SMTP_TIMEOUT)
+        elif k == "webhook_url":
+            # The UI echoes the masked placeholder back on an unchanged save;
+            # never persist the mask over the real stored URL (mirrors the Kuma
+            # push-URL import guard, see _is_masked_kuma).
+            if _is_masked_kuma(v):
+                continue
+            sv = (v or "").strip()
         elif v is True:
             sv = "true"
         elif v is False:
@@ -2470,6 +2782,28 @@ def put_settings():
     _apply_settings(db, data)
     db.commit()
     return get_settings()
+
+
+@app.route("/api/notifications/webhook-url", methods=["POST"])
+def reveal_webhook_url():
+    """Return the stored webhook URL (which may carry a token) in clear.
+
+    Parity with reveal_kuma_url: a POST so the global `_guard_requests` hook
+    (X-Requested-With) and the RBAC gate (admin-only on mutating methods) both
+    apply, keeping the token out of every GET body and out of a viewer's reach.
+    Used by the Settings form to populate the field for editing/verification.
+    """
+    return jsonify({"webhook_url": resolve_webhook_url(get_db())})
+
+
+@app.route("/api/notifications/test", methods=["POST"])
+def post_test_notifications():
+    """Send a test through every currently-configured notification channel.
+
+    Admin-only + CSRF-guarded via the shared gates (POST under /api/). Returns
+    per-channel success/failure. The details are deliberately secret-free (no
+    URLs, tokens, credentials, or raw exception messages)."""
+    return jsonify({"results": send_test_notifications(get_db())})
 
 
 # ---- Bulk import / export (config backup) ---- #

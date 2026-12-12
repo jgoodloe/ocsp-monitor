@@ -6,6 +6,49 @@ entries under **Unreleased** into a dated version section.
 
 ## Unreleased
 
+- Make the non-secret notification config editable in **Settings → Notifications**
+  (#58), instead of being environment-only — consistent with how the Uptime Kuma
+  URL and the test thresholds are already UI-editable. The failure threshold and
+  the non-secret targets (webhook URL and SMTP host/port/from/to/STARTTLS/SMTPS/
+  timeout) now follow the cert-expiry pattern: each `OCSPMON_*` env var **seeds**
+  a stored setting on first start, after which the stored value is authoritative
+  (resolution is DB-over-env; env is the fallback when a row is unset). Secrets
+  stay env-only and are never written to the DB or returned by the API:
+  `OCSPMON_SMTP_PASSWORD` and `OCSPMON_SMTP_USERNAME`, and any token in the
+  webhook URL — the webhook URL is stored but **always masked** in API responses
+  and revealed only through a new CSRF-guarded, admin-only
+  `POST /api/notifications/webhook-url`, mirroring the Kuma push-URL reveal. The
+  SSRF egress checks on the webhook (`validate_outbound_url` + pinned request,
+  redirects disabled) are unchanged. Adds `POST /api/notifications/test`
+  (admin-only, CSRF-guarded) and a **Send test** button that fires a test through
+  every currently-configured channel (Kuma / webhook / email) and reports
+  per-channel success or failure.
+- Add an **admin-only global audit view** (#60). A new `GET /api/audit` endpoint
+  returns the audit trail across all responders, newest first, with the
+  responder alias joined in; it takes a bounded `limit` (default 200, hard-capped
+  via `OCSPMON_AUDIT_LIMIT_MAX`, default 1000) and optional `from`/`to` window
+  params (parsed with the shared timestamp parser, fully parameterized SQL). The
+  endpoint is gated to administrators (viewers and anonymous callers are denied);
+  the existing per-responder `GET /api/responders/{id}/audit` is unchanged. The
+  UI gains an **Audit** button, shown only to admins (gated via `/api/auth/me`),
+  that lists recent events with timestamp, event and responder alias. The trail
+  currently covers responder create/enable/disable events; auth and token events
+  are not yet recorded.
+- Add a **response-time trend chart** to the responder History view (#57): the
+  per-check latency series from `GET /api/responders/{id}/response-times` is now
+  drawn as a dependency-free inline SVG line chart (ms on the y-axis, a
+  selectable 24h/7d/30d window, per-sample dots that turn red on a non-`Valid`
+  check, an empty state, and an accessible `role="img"`/`aria-label` summary).
+  UI only — no backend change; renders under the app's strict CSP with no
+  external chart library.
+- Add an admin-only **API tokens** screen to the dashboard UI (#59): list tokens
+  (metadata only — the secret is never shown for existing tokens), create a token
+  (name + `read`/`readwrite` scope; the plaintext is shown exactly once, with a
+  copy button and a "store it now, it won't be shown again" warning), and revoke
+  tokens. The section is gated on an admin session (`GET /api/auth/me`) and uses
+  the existing `/api/auth/tokens` endpoints, which still enforce admin
+  server-side. UI only — no backend or API change.
+
 ## v1.3.1 - 2026-12-11
 
 - Document how to reach the machine-facing APIs (Prometheus `/metrics`, the

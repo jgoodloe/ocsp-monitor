@@ -21,6 +21,17 @@ Planned enhancements to OCSP Monitor. Each item has a tracking issue; the
 |---|---------|-------|
 | 8 | Extended protocol coverage — CRL cross-check / OCSP nonce (RFC 8954) / stapling | [#43](https://github.com/jgoodloe/ocsp-monitor/issues/43) |
 
+## Shipped refinements
+
+- **Notification settings in the UI + Send test** ([#58](https://github.com/jgoodloe/ocsp-monitor/issues/58)).
+  The non-secret notification config from #36 (failure threshold, webhook URL,
+  SMTP host/port/from/to/STARTTLS/SMTPS/timeout) is now editable in Settings,
+  following the cert-expiry pattern: the `OCSPMON_*` env vars **seed** editable
+  settings and resolution is DB-over-env. Secrets (`OCSPMON_SMTP_PASSWORD`,
+  `OCSPMON_SMTP_USERNAME`, and any token in the webhook URL) stay env-only; the
+  webhook URL is stored masked and revealed only via a CSRF-guarded admin
+  endpoint. A **Send test** button exercises each configured channel.
+
 ## Guiding constraints
 
 All features follow the existing codebase norms:

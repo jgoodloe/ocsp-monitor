@@ -128,7 +128,13 @@
     <span class="msg muted" id="globalMsg"></span>
     <span class="msg muted" id="authUser" style="display:none"></span>
     <button class="secondary" onclick="openReports()">Reports</button>
+    <!-- BEGIN audit-ui -->
+    <button class="secondary" id="auditBtn" style="display:none" onclick="openAudit()">Audit</button>
+    <!-- END audit-ui -->
     <button class="secondary" onclick="openSettings()">Settings</button>
+    <!-- BEGIN token-ui -->
+    <button class="secondary" id="tokensBtn" style="display:none" onclick="openTokens()">API tokens</button>
+    <!-- END token-ui -->
     <button onclick="openForm()">+ Add responder</button>
     <button class="secondary" id="signOutBtn" style="display:none" onclick="signOut()">Sign out</button>
   </div>
@@ -205,6 +211,19 @@
 <div class="overlay" id="histOverlay">
   <div class="modal">
     <h2 id="histTitle">History</h2>
+    <!-- BEGIN latency-chart -->
+    <div id="latencySection" style="margin:0 0 18px">
+      <div style="display:flex; justify-content:space-between; align-items:baseline; gap:10px; margin-bottom:6px">
+        <h3 style="margin:0; font-size:13px; color:var(--muted); text-transform:uppercase; letter-spacing:.03em">Response time (ms)</h3>
+        <select id="latWindow" style="width:auto; background:var(--bg); border:1px solid var(--border); border-radius:6px; color:var(--text); padding:5px 8px; font-size:12px; font-family:inherit" onchange="renderLatencyChart()" aria-label="Latency chart time window">
+          <option value="24">Last 24 hours</option>
+          <option value="168" selected>Last 7 days</option>
+          <option value="720">Last 30 days</option>
+        </select>
+      </div>
+      <div id="latBody" class="small"></div>
+    </div>
+    <!-- END latency-chart -->
     <div id="histBody" class="small"></div>
     <div class="modal-actions">
       <button class="secondary" onclick="closeHist()">Close</button>
@@ -235,6 +254,49 @@
     <label style="margin-top:16px">Default certificate expiry lead time (days)
       <span class="muted">— used by the “Subject-cert expiry” test; 0 disables it</span></label>
     <input type="number" id="s_certexp" min="0" placeholder="0">
+    <!-- BEGIN notify-ui -->
+    <h2 style="margin-top:24px;font-size:1.05rem">Notifications</h2>
+    <div class="muted small" style="margin-bottom:6px">
+      Alerts fire on sustained status changes. Secrets (SMTP password/username,
+      any token in the webhook URL) stay in environment variables and are never
+      stored or shown here.
+    </div>
+    <label style="margin-top:10px">Failure threshold
+      <span class="muted">— consecutive failing checks before a “down” alert</span></label>
+    <input type="number" id="s_alert_threshold" min="1" placeholder="3">
+    <label style="margin-top:16px">Webhook URL
+      <span class="muted">— POST JSON on alerts; masked once saved</span></label>
+    <input type="text" id="s_webhook_url" placeholder="https://hooks.example.com/t/TOKEN">
+    <div class="muted small" id="s_webhook_hint" style="margin-top:4px"></div>
+    <label style="margin-top:16px">SMTP host</label>
+    <input type="text" id="s_smtp_host" placeholder="smtp.example.com (blank disables email)">
+    <div class="settings-row" style="gap:12px">
+      <div style="flex:1">
+        <label style="margin:0 0 4px">Port</label>
+        <input type="number" id="s_smtp_port" min="1" placeholder="587">
+      </div>
+      <div style="flex:1">
+        <label style="margin:0 0 4px">Timeout (s)</label>
+        <input type="number" id="s_smtp_timeout" min="1" placeholder="10">
+      </div>
+    </div>
+    <label style="margin-top:10px">From address</label>
+    <input type="text" id="s_smtp_from" placeholder="ocsp-monitor@example.com">
+    <label style="margin-top:16px">To addresses
+      <span class="muted">— comma-separated</span></label>
+    <input type="text" id="s_smtp_to" placeholder="ops@example.com, oncall@example.com">
+    <div class="settings-row">
+      <input type="checkbox" id="s_smtp_use_tls"><label for="s_smtp_use_tls" style="margin:0">STARTTLS</label>
+    </div>
+    <div class="settings-row">
+      <input type="checkbox" id="s_smtp_use_ssl"><label for="s_smtp_use_ssl" style="margin:0">Implicit TLS (SMTPS)</label>
+    </div>
+    <div class="muted small" id="s_smtp_secret_hint" style="margin-top:4px"></div>
+    <div style="margin-top:14px">
+      <button class="secondary" type="button" onclick="sendTestNotification()">Send test</button>
+      <span class="muted small" id="s_test_result" style="margin-left:10px"></span>
+    </div>
+    <!-- END notify-ui -->
     <div class="modal-actions">
       <button class="secondary" onclick="closeSettings()">Cancel</button>
       <button onclick="saveSettings()">Save</button>
@@ -305,6 +367,83 @@
     </div>
   </div>
 </div>
+
+<!-- BEGIN audit-ui -->
+<!-- Audit modal (admin only): global, newest-first audit feed. -->
+<div class="overlay" id="auditOverlay">
+  <div class="modal wide">
+    <h2>Audit log</h2>
+    <div class="muted small" style="margin-bottom:10px">
+      Recent responder events (create / enable / disable), newest first.
+    </div>
+    <table>
+      <thead>
+        <tr><th style="width:210px">Time</th><th style="width:140px">Event</th><th>Responder</th></tr>
+      </thead>
+      <tbody id="auditRows"></tbody>
+    </table>
+    <div class="empty" id="auditEmpty" style="display:none">No audit events recorded yet.</div>
+    <div class="modal-actions">
+      <button class="secondary" onclick="closeAudit()">Close</button>
+    </div>
+  </div>
+</div>
+<!-- END audit-ui -->
+<!-- BEGIN token-ui -->
+<!-- API tokens modal (admin only). Lists token metadata, creates a token (whose
+     plaintext the API returns exactly once), and revokes tokens. -->
+<div class="overlay" id="tokensOverlay">
+  <div class="modal wide">
+    <h2>API tokens</h2>
+    <div class="muted small" style="margin-bottom:12px">
+      Scoped bearer tokens for non-interactive access (cron/CI). Send them as
+      <code>Authorization: Bearer &lt;token&gt;</code>. A <b>read</b> token may call GET
+      endpoints and reports; a <b>readwrite</b> token has full access. Secrets are
+      stored hashed and are never shown again after creation.
+    </div>
+
+    <div class="uptime-card">
+      <b>Create a token</b>
+      <div class="rep-controls" style="margin-top:8px">
+        <div style="flex:1;min-width:180px">
+          <label style="margin:0 0 4px">Name *</label>
+          <input type="text" id="tok_name" placeholder="e.g. ci-pipeline">
+        </div>
+        <div>
+          <label style="margin:0 0 4px">Scope</label>
+          <select id="tok_scope">
+            <option value="read">read</option>
+            <option value="readwrite">readwrite</option>
+          </select>
+        </div>
+        <div><button id="tokCreateBtn" onclick="createToken()">Create</button></div>
+      </div>
+      <div class="errors" id="tokenErrors"></div>
+    </div>
+
+    <!-- One-time secret reveal. Shown only immediately after a successful create;
+         the value lives in a readonly input (set via .value, never innerHTML). -->
+    <div class="uptime-card" id="tokenSecretBox" style="display:none; border-color: var(--warn)">
+      <b>New token created</b>
+      <div class="small" style="color: var(--warn); margin:6px 0">
+        Store this token now — it will not be shown again.
+      </div>
+      <div style="display:flex; gap:8px; align-items:center">
+        <input type="text" id="tokenSecret" readonly
+               style="font-family: ui-monospace, Menlo, Consolas, monospace; font-size:12px">
+        <button class="secondary tiny" onclick="copyTokenSecret()">Copy</button>
+        <button class="secondary tiny" onclick="dismissTokenSecret()">Dismiss</button>
+      </div>
+    </div>
+
+    <div id="tokensBody" class="small" style="margin-top:14px"></div>
+
+    <div class="modal-actions">
+      <button class="secondary" onclick="closeTokens()">Close</button>
+    </div>
+  </div>
+</div>
+<!-- END token-ui -->
 
 <script>
 // All API calls are RELATIVE to the current page — this is what makes the app
@@ -573,6 +712,9 @@ async function showHist(id) {
   const body = document.getElementById('histBody');
   body.innerHTML = '<span class="muted">Loading…</span>';
   document.getElementById('histOverlay').classList.add('open');
+  // === latency-chart start ===
+  renderLatencyChart(id);
+  // === latency-chart end ===
   const res = await fetch(API('/responders/' + id + '/history?limit=100'));
   const data = await res.json();
   if (!data.length) { body.innerHTML = '<span class="muted">No status changes recorded yet.</span>'; return; }
@@ -595,6 +737,27 @@ async function openSettings() {
   document.getElementById('s_resptime').value = s.default_response_time_ms || '';
   document.getElementById('s_certexp').value =
     (s.default_cert_expiry_warn_days == null ? '' : s.default_cert_expiry_warn_days);
+  // === notify-ui start ===
+  document.getElementById('s_alert_threshold').value = s.alert_failure_threshold || '';
+  // The webhook URL is masked in GET responses; reveal the real value on demand
+  // (CSRF-guarded POST) so saving preserves it — blank clears it, as for Kuma.
+  const wh = document.getElementById('s_webhook_url');
+  wh.value = s.webhook_url_set ? await revealWebhookUrl() : '';
+  document.getElementById('s_webhook_hint').textContent =
+    s.webhook_url_set ? 'A webhook URL is configured. Clear the box to disable it.' : '';
+  document.getElementById('s_smtp_host').value = s.smtp_host || '';
+  document.getElementById('s_smtp_port').value = s.smtp_port || '';
+  document.getElementById('s_smtp_timeout').value = s.smtp_timeout || '';
+  document.getElementById('s_smtp_from').value = s.smtp_from || '';
+  document.getElementById('s_smtp_to').value = s.smtp_to || '';
+  document.getElementById('s_smtp_use_tls').checked = !!s.smtp_use_tls;
+  document.getElementById('s_smtp_use_ssl').checked = !!s.smtp_use_ssl;
+  document.getElementById('s_smtp_secret_hint').textContent =
+    (s.smtp_username_set || s.smtp_password_set)
+      ? 'SMTP credentials are configured via environment variables.'
+      : 'SMTP username/password are set via environment variables (OCSPMON_SMTP_USERNAME/_PASSWORD).';
+  document.getElementById('s_test_result').textContent = '';
+  // === notify-ui end ===
   document.getElementById('settingsOverlay').classList.add('open');
 }
 function closeSettings() { document.getElementById('settingsOverlay').classList.remove('open'); }
@@ -606,10 +769,74 @@ async function saveSettings() {
     default_tests: selectedTests('s_tests_box'),
     default_response_time_ms: parseInt(document.getElementById('s_resptime').value) || 2000,
     default_cert_expiry_warn_days: parseInt(document.getElementById('s_certexp').value) || 0,
+    // === notify-ui start ===
+    alert_failure_threshold: parseInt(document.getElementById('s_alert_threshold').value) || 3,
+    webhook_url: document.getElementById('s_webhook_url').value.trim(),
+    smtp_host: document.getElementById('s_smtp_host').value.trim(),
+    smtp_port: parseInt(document.getElementById('s_smtp_port').value) || 587,
+    smtp_timeout: parseInt(document.getElementById('s_smtp_timeout').value) || 10,
+    smtp_from: document.getElementById('s_smtp_from').value.trim(),
+    smtp_to: document.getElementById('s_smtp_to').value.trim(),
+    smtp_use_tls: document.getElementById('s_smtp_use_tls').checked,
+    smtp_use_ssl: document.getElementById('s_smtp_use_ssl').checked,
+    // === notify-ui end ===
   });
   globalDefaultTests = selectedTests('s_tests_box');
   closeSettings(); flash('Settings saved.');
 }
+
+// === notify-ui start ===
+// Reveal the stored (unmasked) webhook URL via the CSRF-guarded POST endpoint,
+// mirroring revealKuma — the token is never in a GET body.
+async function revealWebhookUrl() {
+  try {
+    const res = await mutate(API('/notifications/webhook-url'), 'POST');
+    if (!res.ok) return '';
+    return (await res.json()).webhook_url || '';
+  } catch (e) { return ''; }
+}
+
+// Send a test through the currently-configured channels and show per-channel
+// results. Save first so the test reflects what's in the form.
+async function sendTestNotification() {
+  const out = document.getElementById('s_test_result');
+  out.textContent = 'Saving and sending…';
+  try {
+    await saveSettingsSilent();
+    const res = await mutate(API('/notifications/test'), 'POST');
+    if (!res.ok) { out.textContent = 'Test failed (' + res.status + ').'; return; }
+    const data = await res.json();
+    const parts = (data.results || []).map(r => {
+      if (r.configured === false) return r.channel + ': not configured';
+      return r.channel + ': ' + (r.ok ? 'OK' : 'failed') + ' (' + esc(r.detail || '') + ')';
+    });
+    out.textContent = parts.join('  ·  ') || 'No channels configured.';
+  } catch (e) {
+    out.textContent = 'Test failed (network error).';
+  }
+}
+
+// Persist the current Settings form without closing the modal or flashing.
+async function saveSettingsSilent() {
+  await mutate(API('/settings'), 'PUT', {
+    debug_logging: document.getElementById('s_debug').checked,
+    log_only_failures: document.getElementById('s_failures').checked,
+    uptime_kuma_logging: document.getElementById('s_kuma').checked,
+    default_tests: selectedTests('s_tests_box'),
+    default_response_time_ms: parseInt(document.getElementById('s_resptime').value) || 2000,
+    default_cert_expiry_warn_days: parseInt(document.getElementById('s_certexp').value) || 0,
+    alert_failure_threshold: parseInt(document.getElementById('s_alert_threshold').value) || 3,
+    webhook_url: document.getElementById('s_webhook_url').value.trim(),
+    smtp_host: document.getElementById('s_smtp_host').value.trim(),
+    smtp_port: parseInt(document.getElementById('s_smtp_port').value) || 587,
+    smtp_timeout: parseInt(document.getElementById('s_smtp_timeout').value) || 10,
+    smtp_from: document.getElementById('s_smtp_from').value.trim(),
+    smtp_to: document.getElementById('s_smtp_to').value.trim(),
+    smtp_use_tls: document.getElementById('s_smtp_use_tls').checked,
+    smtp_use_ssl: document.getElementById('s_smtp_use_ssl').checked,
+  });
+}
+// === notify-ui end ===
 
 // ---- Reports ----
 let reportTab = 'uptime';
@@ -818,6 +1045,145 @@ async function loadVersion() {
   } catch (e) { /* non-fatal */ }
 }
 
+// === token-ui start ===
+// Admin-only API token management. Uses the existing endpoints
+// (GET/POST /api/auth/tokens, DELETE /api/auth/tokens/<id>); adds no backend.
+// The Create endpoint returns the plaintext token exactly once — it is shown
+// once here and never re-fetched (the list endpoint returns metadata only).
+let TOKENS = [];  // last-loaded token metadata rows, by reference
+
+// Reveal the admin-only toolbar button only for a signed-in admin. /api/auth/me
+// is 401 for anonymous/open-mode and carries is_admin for a session user; the
+// token endpoints enforce admin server-side regardless, so this is UI gating only.
+async function tokenUiInit() {
+  try {
+    const res = await fetch(API('/auth/me'));
+    if (!res.ok) return;
+    const me = await res.json();
+    if (me && me.is_admin) document.getElementById('tokensBtn').style.display = '';
+  } catch (e) { /* non-fatal: button stays hidden */ }
+}
+
+function openTokens() {
+  document.getElementById('tokenErrors').textContent = '';
+  document.getElementById('tok_name').value = '';
+  document.getElementById('tok_scope').value = 'read';
+  dismissTokenSecret();
+  document.getElementById('tokensOverlay').classList.add('open');
+  loadTokens();
+}
+function closeTokens() { document.getElementById('tokensOverlay').classList.remove('open'); }
+
+// Resolve a token name from loaded state by id (never thread the name through an
+// inline handler attribute — same XSS-safety pattern as aliasFor()).
+function tokenNameFor(id) {
+  const t = TOKENS.find(x => x.id === id);
+  return t ? t.name : '';
+}
+
+async function loadTokens() {
+  const body = document.getElementById('tokensBody');
+  body.innerHTML = '<span class="muted">Loading…</span>';
+  try {
+    const res = await fetch(API('/auth/tokens'));
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      body.innerHTML = esc(err.message || 'Failed to load tokens.');
+      return;
+    }
+    TOKENS = (await res.json()).tokens || [];
+    renderTokens();
+  } catch (e) { body.innerHTML = esc('Failed to load tokens: ' + e.message); }
+}
+
+function renderTokens() {
+  const body = document.getElementById('tokensBody');
+  if (!TOKENS.length) {
+    body.innerHTML = '<div class="muted small">No API tokens yet.</div>';
+    return;
+  }
+  const rows = TOKENS.map(t => {
+    const status = t.is_active
+      ? '<span class="badge Valid">active</span>'
+      : '<span class="badge Unknown">revoked</span>';
+    const action = t.is_active
+      ? `<button class="danger tiny" onclick="revokeToken(${t.id})">Revoke</button>`
+      : '<span class="muted small">—</span>';
+    return `<tr>
+      <td><b>${esc(t.name)}</b></td>
+      <td class="small">${esc(t.scope)}</td>
+      <td>${status}</td>
+      <td class="small">${fmt(t.created_at)}</td>
+      <td class="small">${t.last_used_at ? fmt(t.last_used_at) : 'never'}</td>
+      <td><div class="actions">${action}</div></td>
+    </tr>`;
+  }).join('');
+  body.innerHTML = `<table><thead><tr>
+      <th>Name</th><th>Scope</th><th>Status</th><th>Created</th><th>Last used</th><th></th>
+    </tr></thead><tbody>${rows}</tbody></table>`;
+}
+
+async function createToken() {
+  const errEl = document.getElementById('tokenErrors');
+  errEl.textContent = '';
+  const name = document.getElementById('tok_name').value.trim();
+  const scope = document.getElementById('tok_scope').value;
+  if (!name) { errEl.textContent = 'A token name is required.'; return; }
+  const btn = document.getElementById('tokCreateBtn');
+  btn.disabled = true;
+  try {
+    const res = await mutate(API('/auth/tokens'), 'POST', { name, scope });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) { errEl.textContent = data.message || 'Create failed.'; return; }
+    // Show the plaintext ONCE. Set it as the input's value (not innerHTML).
+    const secret = document.getElementById('tokenSecret');
+    secret.value = data.token || '';
+    document.getElementById('tokenSecretBox').style.display = '';
+    document.getElementById('tok_name').value = '';
+    document.getElementById('tok_scope').value = 'read';
+    flash('Token created.');
+    loadTokens();
+  } catch (e) { errEl.textContent = e.message; }
+  finally { btn.disabled = false; }
+}
+
+function copyTokenSecret() {
+  const el = document.getElementById('tokenSecret');
+  el.focus();
+  el.select();
+  const done = () => flash('Token copied to clipboard.');
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(el.value).then(done, () => {
+      // Insecure context / permission denied: fall back to the manual selection.
+      try { document.execCommand('copy'); done(); }
+      catch (e) { flash('Copy failed — select the token and copy manually.'); }
+    });
+  } else {
+    try { document.execCommand('copy'); done(); }
+    catch (e) { flash('Copy failed — select the token and copy manually.'); }
+  }
+}
+
+function dismissTokenSecret() {
+  const box = document.getElementById('tokenSecretBox');
+  box.style.display = 'none';
+  document.getElementById('tokenSecret').value = '';
+}
+
+async function revokeToken(id) {
+  const name = tokenNameFor(id);
+  if (!confirm('Revoke token "' + name + '"? It will stop working immediately.')) return;
+  const res = await mutate(API('/auth/tokens/' + id), 'DELETE');
+  if (res.ok) { flash('Token revoked.'); loadTokens(); }
+  else {
+    const err = await res.json().catch(() => ({}));
+    flash(err.message || 'Revoke failed.');
+  }
+}
+
+tokenUiInit();
+// === token-ui end ===
+
 async function init() {
   initAuth();
   loadVersion();
@@ -829,6 +1195,150 @@ async function init() {
 }
 init();
 setInterval(load, 15000);  // poll for live status
+
+// === audit-ui start ===
+// Admin-only global audit view. The button is shown only to admins (or in open
+// mode, where everyone has full access); the backend enforces the real gate.
+function auditEventClass(ev) {
+  if (ev === 'disabled') return 'pill skip';
+  return 'pill pass';  // created / enabled (and any future event)
+}
+async function loadAudit() {
+  const body = document.getElementById('auditRows');
+  const empty = document.getElementById('auditEmpty');
+  body.innerHTML = '<tr><td colspan="3" class="muted">Loading…</td></tr>';
+  empty.style.display = 'none';
+  try {
+    const res = await fetch(API('/audit?limit=200'));
+    if (!res.ok) {
+      body.innerHTML = '<tr><td colspan="3" class="muted">Unable to load audit log.</td></tr>';
+      return;
+    }
+    const rows = await res.json();
+    if (!rows.length) { body.innerHTML = ''; empty.style.display = 'block'; return; }
+    body.innerHTML = rows.map(r => {
+      const who = r.cert_alias != null
+        ? esc(r.cert_alias)
+        : '<span class="muted">#' + (r.responder_id == null ? '?' : r.responder_id) + '</span>';
+      return `<tr>
+        <td class="muted small">${fmt(r.timestamp)}</td>
+        <td><span class="${auditEventClass(r.event)}">${esc(r.event)}</span></td>
+        <td>${who}</td>
+      </tr>`;
+    }).join('');
+  } catch (e) {
+    body.innerHTML = '<tr><td colspan="3" class="muted">Unable to load audit log.</td></tr>';
+  }
+}
+function openAudit() {
+  document.getElementById('auditOverlay').classList.add('open');
+  loadAudit();
+}
+function closeAudit() { document.getElementById('auditOverlay').classList.remove('open'); }
+async function initAuditUi() {
+  // Gate the Audit button on admin via /api/auth/me; in open mode (auth not
+  // required) everyone has full access, so show it unconditionally.
+  try {
+    const cfg = await (await fetch(API('/auth/config'))).json();
+    let show = !cfg.auth_required;
+    if (!show) {
+      const me = await fetch(API('/auth/me'));
+      if (me.ok) show = !!(await me.json()).is_admin;
+    }
+    if (show) document.getElementById('auditBtn').style.display = '';
+  } catch (e) { /* non-fatal: leave the button hidden */ }
+}
+initAuditUi();
+// === audit-ui end ===
+// === latency-chart start ===
+// Per-responder response-time trend, drawn as dependency-free inline SVG so it
+// works under the app's strict CSP (no external chart library allowed).
+let latResponderId = null;
+
+async function renderLatencyChart(id) {
+  if (id !== undefined && id !== null) latResponderId = id;
+  const rid = latResponderId;
+  const body = document.getElementById('latBody');
+  if (rid == null || !body) return;
+  const hours = parseInt(document.getElementById('latWindow').value) || 168;
+  const to = new Date();
+  const from = new Date(Date.now() - hours * 3600 * 1000);
+  const qs = new URLSearchParams({ from: from.toISOString(), to: to.toISOString() });
+  body.innerHTML = '<span class="muted">Loading…</span>';
+  try {
+    const res = await fetch(API('/responders/' + rid + '/response-times?' + qs.toString()));
+    if (!res.ok) { body.innerHTML = '<span class="muted">Could not load response times.</span>'; return; }
+    const data = await res.json();
+    body.innerHTML = latencyChartSvg(data.samples || [], from, to);
+  } catch (e) {
+    body.innerHTML = '<span class="muted">Could not load response times.</span>';
+  }
+}
+
+// "Nice" upper bound for an axis so ticks land on round numbers.
+function latNiceCeil(v) {
+  if (!(v > 0)) return 1;
+  const pow = Math.pow(10, Math.floor(Math.log10(v)));
+  const n = v / pow;
+  const m = n <= 1 ? 1 : n <= 2 ? 2 : n <= 5 ? 5 : 10;
+  return m * pow;
+}
+
+function latencyChartSvg(samples, from, to) {
+  const pts = (samples || []).filter(s => typeof s.response_ms === 'number' && isFinite(s.response_ms));
+  if (!pts.length) {
+    return '<div class="muted" style="padding:16px 0; text-align:center">No response-time samples in this window.</div>';
+  }
+  const vals = pts.map(s => s.response_ms);
+  const maxV = Math.max(...vals), minV = Math.min(...vals);
+  const avg = Math.round(vals.reduce((a, b) => a + b, 0) / vals.length);
+  const yMax = latNiceCeil(maxV);
+  const t0 = from.getTime(), t1 = to.getTime(), tSpan = Math.max(1, t1 - t0);
+
+  // Geometry (viewBox units; the SVG scales to its container width).
+  const W = 640, H = 200, mL = 48, mR = 12, mT = 12, mB = 28;
+  const pw = W - mL - mR, ph = H - mT - mB;
+  const xOf = ts => { const t = new Date(ts).getTime(); return mL + pw * Math.min(1, Math.max(0, (t - t0) / tSpan)); };
+  const yOf = v => mT + ph * (1 - v / (yMax || 1));
+
+  // Horizontal gridlines + y labels (0 .. yMax in 4 steps).
+  let grid = '';
+  for (let i = 0; i <= 4; i++) {
+    const v = (yMax * i) / 4, y = yOf(v);
+    grid += `<line x1="${mL}" y1="${y.toFixed(1)}" x2="${W - mR}" y2="${y.toFixed(1)}" stroke="var(--border)" stroke-width="1"/>`;
+    grid += `<text x="${mL - 6}" y="${(y + 3).toFixed(1)}" text-anchor="end" font-size="10" fill="var(--muted)">${Math.round(v)}</text>`;
+  }
+
+  // X axis labels: start, middle, end of the window.
+  const fmtX = ms => { const d = new Date(ms); return (t1 - t0) <= 48 * 3600 * 1000 ? d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : d.toLocaleDateString(); };
+  const xLabels =
+    `<text x="${mL}" y="${H - 8}" text-anchor="start" font-size="10" fill="var(--muted)">${esc(fmtX(t0))}</text>` +
+    `<text x="${(mL + (W - mR)) / 2}" y="${H - 8}" text-anchor="middle" font-size="10" fill="var(--muted)">${esc(fmtX((t0 + t1) / 2))}</text>` +
+    `<text x="${W - mR}" y="${H - 8}" text-anchor="end" font-size="10" fill="var(--muted)">${esc(fmtX(t1))}</text>`;
+
+  // The trend line + per-sample dots (red when that check did not pass).
+  const coords = pts.map(s => [xOf(s.ts), yOf(s.response_ms)]);
+  const poly = coords.map(c => `${c[0].toFixed(1)},${c[1].toFixed(1)}`).join(' ');
+  const line = coords.length > 1
+    ? `<polyline points="${poly}" fill="none" stroke="var(--accent)" stroke-width="1.5"/>`
+    : '';
+  const dots = pts.map((s, i) => {
+    const bad = s.status && s.status !== 'Valid';
+    return `<circle cx="${coords[i][0].toFixed(1)}" cy="${coords[i][1].toFixed(1)}" r="2.5" fill="${bad ? 'var(--bad)' : 'var(--accent)'}"><title>${esc(fmt(s.ts))} — ${s.response_ms} ms${bad ? ' (' + esc(s.status) + ')' : ''}</title></circle>`;
+  }).join('');
+
+  const label = `Response-time trend: ${pts.length} samples, minimum ${minV} ms, maximum ${maxV} ms, average ${avg} ms.`;
+  const summary = `<div class="muted" style="margin-top:6px">${pts.length} samples · min ${minV} ms · avg ${avg} ms · max ${maxV} ms</div>`;
+
+  return `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="${esc(label)}" ` +
+    `style="width:100%; height:auto; display:block; background:var(--bg); border:1px solid var(--border); border-radius:6px">` +
+    `<title>Response time (ms)</title><desc>${esc(label)}</desc>` +
+    grid +
+    `<line x1="${mL}" y1="${mT}" x2="${mL}" y2="${H - mB}" stroke="var(--border)" stroke-width="1"/>` +
+    xLabels + line + dots +
+    `</svg>` + summary;
+}
+// === latency-chart end ===
 </script>
 </body>
 </html>

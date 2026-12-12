@@ -6,6 +6,17 @@ entries under **Unreleased** into a dated version section.
 
 ## Unreleased
 
+- Surface **uptime / SLA** (#71). The `/metrics` exposition gains a new
+  `ocspmon_responder_uptime_ratio` gauge (0–1, labelled by `responder` id +
+  `alias`) computed over a trailing window — `OCSPMON_METRICS_UPTIME_WINDOW_HOURS`
+  (default 24h) — reusing the maintenance-aware uptime report computation, so
+  Grafana / Alertmanager can alert on an SLA breach rather than only
+  instantaneous up/down. A responder with no data in the window emits no sample
+  (absent, not a misleading `0`). The responder History view now also shows an
+  uptime % summary (with an up / down / maintenance-excluded breakdown) for the
+  window selected by the existing 24h/7d/30d control, beside the latency chart.
+  No new dependency; the summary renders under the strict CSP.
+
 ## v1.4.0 - 2026-12-12
 
 - Harden `validate_outbound_url` against a malformed/out-of-range port (#69).

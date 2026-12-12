@@ -76,6 +76,14 @@ SAMPLE_LIMIT = int(os.environ.get("OCSPMON_SAMPLE_LIMIT", str(HISTORY_LIMIT)))
 # so the admin feed can't be asked for an unbounded number of rows.
 AUDIT_FEED_LIMIT_DEFAULT = int(os.environ.get("OCSPMON_AUDIT_LIMIT", "200"))
 AUDIT_FEED_LIMIT_MAX = int(os.environ.get("OCSPMON_AUDIT_LIMIT_MAX", "1000"))
+# Trailing window (hours) over which the /metrics uptime-ratio gauge is computed.
+try:
+    METRICS_UPTIME_WINDOW_HOURS = int(
+        os.environ.get("OCSPMON_METRICS_UPTIME_WINDOW_HOURS", "24"))
+except (TypeError, ValueError):
+    METRICS_UPTIME_WINDOW_HOURS = 24
+if METRICS_UPTIME_WINDOW_HOURS < 1:
+    METRICS_UPTIME_WINDOW_HOURS = 24
 LOG_LEVEL = os.environ.get("LOG_LEVEL", "INFO").upper()
 
 
@@ -2349,13 +2357,18 @@ def _fmt_number(value):
     return repr(f)
 
 
-def render_metrics(rows, now):
+def render_metrics(rows, now, uptime_ratios=None, uptime_window_hours=None):
     """Build the OpenMetrics text body from responder rows and a reference time.
 
     Pure (no DB / clock access) so it is directly unit-testable. `rows` are
     sqlite Rows (or any mapping) from the responders table; `now` is an aware
-    UTC datetime used for the last-check age.
+    UTC datetime used for the last-check age. `uptime_ratios`, when given, maps
+    responder id -> uptime ratio in [0, 1] over the trailing
+    `uptime_window_hours` window; the caller computes it (DB access) and passes
+    it in to keep this function pure. Ids absent from the map (or mapped to
+    None — e.g. no data in the window) emit no uptime sample.
     """
+    uptime_ratios = uptime_ratios or {}
     total = len(rows)
     enabled_count = sum(1 for r in rows if r["enabled"])
 
@@ -2409,6 +2422,18 @@ def render_metrics(rows, now):
         lines.append(f"ocspmon_last_check_age_seconds{{{labels(r)}}} "
                      f"{_fmt_number(round(age, 3))}")
 
+    win = (f" over the trailing {uptime_window_hours}h window"
+           if uptime_window_hours else "")
+    block("ocspmon_responder_uptime_ratio", "gauge",
+          f"Time-weighted uptime ratio (0-1){win}; absent when there is no "
+          f"data in the window.")
+    for r in rows:
+        ratio = uptime_ratios.get(r["id"])
+        if ratio is None:
+            continue
+        lines.append(f"ocspmon_responder_uptime_ratio{{{labels(r)}}} "
+                     f"{_fmt_number(round(ratio, 6))}")
+
     # OpenMetrics text ends with a trailing newline.
     return "\n".join(lines) + "\n"
 
@@ -2422,7 +2447,18 @@ def metrics():
         "SELECT id, cert_alias, status, response_ms, last_run, enabled "
         "FROM responders ORDER BY id"
     ).fetchall()
-    body = render_metrics(rows, datetime.now(timezone.utc))
+    now = datetime.now(timezone.utc)
+    # Time-weighted uptime over the trailing window, maintenance-aware (reuses
+    # the report computation). uptime_pct is None when the window has no data;
+    # such responders emit no uptime sample rather than a misleading 0.
+    win_start = now - timedelta(hours=METRICS_UPTIME_WINDOW_HOURS)
+    uptime_ratios = {}
+    for r in rows:
+        rep = compute_uptime(db, r["id"], win_start, now)
+        pct = rep.get("uptime_pct")
+        uptime_ratios[r["id"]] = None if pct is None else pct / 100.0
+    body = render_metrics(rows, now, uptime_ratios=uptime_ratios,
+                          uptime_window_hours=METRICS_UPTIME_WINDOW_HOURS)
     resp = app.make_response(body)
     resp.headers["Content-Type"] = _METRICS_CONTENT_TYPE
     resp.headers["Cache-Control"] = "no-store, max-age=0"

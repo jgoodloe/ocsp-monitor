@@ -23,8 +23,10 @@ per verification test (green = pass, red = fail, grey = skipped):
 ![Dashboard](screenshots/dashboard.png)
 
 Each responder's history records status changes over time. The same view also
-plots a **response-time trend chart** (dependency-free inline SVG) of the
-per-check latency series, with a selectable 24-hour / 7-day / 30-day window;
+shows an **uptime / SLA summary** — the maintenance-aware uptime % for the
+selected window, with an up / down / maintenance breakdown — and plots a
+**response-time trend chart** (dependency-free inline SVG) of the per-check
+latency series. Both share one selectable 24-hour / 7-day / 30-day window;
 samples from a non-`Valid` check are highlighted:
 
 ![History](screenshots/history.png)
@@ -117,6 +119,7 @@ several certs from the same CA).
 | `OCSPMON_SMTP_USE_SSL` | `false` | **Seeds** use of implicit TLS (SMTPS). Mutually exclusive with STARTTLS. Editable in Settings. |
 | `OCSPMON_SMTP_TIMEOUT` | `10` | **Seeds** the per-connection SMTP timeout (seconds). Editable in Settings. |
 | `OCSPMON_METRICS_TOKEN` | *(empty)* | Bearer token required to scrape `/metrics`. When unset, `/metrics` is reachable only in open mode; when set, a matching `Authorization: Bearer <token>` is always required (see [Metrics](#metrics)). |
+| `OCSPMON_METRICS_UPTIME_WINDOW_HOURS` | `24` | Trailing window (hours) over which the `ocspmon_responder_uptime_ratio` gauge is computed. Minimum 1; invalid values fall back to 24. |
 
 Authentication adds its own `OCSPMON_*` variables (session secret, local admin,
 OIDC/SSO). They are documented in **[docs/AUTH.md](docs/AUTH.md)** and
@@ -575,12 +578,14 @@ Alertmanager. No extra dependency is pulled in — the format is emitted directl
 | `ocspmon_responder_enabled` | gauge | `responder`, `alias` | `1` when the monitor is enabled, else `0`. |
 | `ocspmon_response_time_ms` | gauge | `responder`, `alias` | Round-trip time of the last OCSP check (ms); omitted until first measured. |
 | `ocspmon_last_check_age_seconds` | gauge | `responder`, `alias` | Seconds since the responder was last checked; omitted until the first run. |
+| `ocspmon_responder_uptime_ratio` | gauge | `responder`, `alias` | Time-weighted uptime ratio (`0`–`1`) over the trailing window (`OCSPMON_METRICS_UPTIME_WINDOW_HOURS`, default 24h); maintenance-aware (reuses the uptime report computation). Omitted for a responder with no data in the window, so it reads as absent rather than a misleading `0`. |
 | `ocspmon_responders_total` | gauge | — | Number of configured responders. |
 | `ocspmon_responders_enabled` | gauge | — | Number of enabled responders. |
 
 Labels are kept to the responder `id` and `alias` only (no high-cardinality
-labels). Alert on, for example, `ocspmon_responder_up == 0` or a large
-`ocspmon_last_check_age_seconds` (the scheduler is stalled or a check is stuck).
+labels). Alert on, for example, `ocspmon_responder_up == 0`, a large
+`ocspmon_last_check_age_seconds` (the scheduler is stalled or a check is stuck),
+or `ocspmon_responder_uptime_ratio < 0.999` for an SLA breach over the window.
 
 **Access is fail-closed.** Set `OCSPMON_METRICS_TOKEN` to a random secret and
 have the scraper send it as `Authorization: Bearer <token>`; the comparison is

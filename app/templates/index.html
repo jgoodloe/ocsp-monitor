@@ -219,11 +219,14 @@
 <div class="overlay" id="histOverlay">
   <div class="modal">
     <h2 id="histTitle">History</h2>
+    <!-- BEGIN sla-summary -->
+    <div id="slaSummary" class="small" style="margin:0 0 14px"></div>
+    <!-- END sla-summary -->
     <!-- BEGIN latency-chart -->
     <div id="latencySection" style="margin:0 0 18px">
       <div style="display:flex; justify-content:space-between; align-items:baseline; gap:10px; margin-bottom:6px">
         <h3 style="margin:0; font-size:13px; color:var(--muted); text-transform:uppercase; letter-spacing:.03em">Response time (ms)</h3>
-        <select id="latWindow" style="width:auto; background:var(--bg); border:1px solid var(--border); border-radius:6px; color:var(--text); padding:5px 8px; font-size:12px; font-family:inherit" onchange="renderLatencyChart()" aria-label="Latency chart time window">
+        <select id="latWindow" style="width:auto; background:var(--bg); border:1px solid var(--border); border-radius:6px; color:var(--text); padding:5px 8px; font-size:12px; font-family:inherit" onchange="renderHistWindow()" aria-label="History time window">
           <option value="24">Last 24 hours</option>
           <option value="168" selected>Last 7 days</option>
           <option value="720">Last 30 days</option>
@@ -739,6 +742,9 @@ async function showHist(id) {
   // === latency-chart start ===
   renderLatencyChart(id);
   // === latency-chart end ===
+  // === sla-summary start ===
+  renderUptimeSummary(id);
+  // === sla-summary end ===
   const res = await fetch(API('/responders/' + id + '/history?limit=100'));
   const data = await res.json();
   if (!data.length) { body.innerHTML = '<span class="muted">No status changes recorded yet.</span>'; return; }
@@ -1277,6 +1283,57 @@ async function initAuditUi() {
 }
 initAuditUi();
 // === audit-ui end ===
+// === sla-summary start ===
+// Uptime / SLA summary for the responder shown in the History modal, over the
+// window chosen in #latWindow. Reuses the maintenance-aware /reports/uptime
+// computation; no chart library (strict CSP).
+let slaResponderId = null;
+
+// Combined handler for the shared window selector: refresh both the uptime
+// summary and the latency chart so they always describe the same window.
+function renderHistWindow() {
+  renderUptimeSummary();
+  renderLatencyChart();
+}
+
+async function renderUptimeSummary(id) {
+  if (id !== undefined && id !== null) slaResponderId = id;
+  const rid = slaResponderId;
+  const el = document.getElementById('slaSummary');
+  if (rid == null || !el) return;
+  const hours = parseInt(document.getElementById('latWindow').value) || 168;
+  const to = new Date();
+  const from = new Date(Date.now() - hours * 3600 * 1000);
+  const qs = new URLSearchParams({
+    responder_ids: String(rid), from: from.toISOString(), to: to.toISOString(),
+  });
+  el.innerHTML = '<span class="muted">Loading uptime…</span>';
+  try {
+    const res = await fetch(API('/reports/uptime?' + qs.toString()));
+    if (!res.ok) { el.innerHTML = '<span class="muted">Could not load uptime.</span>'; return; }
+    const data = await res.json();
+    const rep = (data.responders || []).find(r => r.responder_id === rid) || (data.responders || [])[0];
+    if (!rep || rep.uptime_pct == null) {
+      el.innerHTML = '<span class="muted">No uptime data in this window.</span>';
+      return;
+    }
+    const pct = rep.uptime_pct;
+    const cls = pct >= 99.9 ? 'Valid' : (pct >= 99 ? '' : 'Invalid');
+    const upH = (rep.up_seconds / 3600);
+    const downH = (rep.down_seconds / 3600);
+    const maintH = (rep.maintenance_seconds / 3600);
+    const fmtH = h => h >= 10 ? h.toFixed(0) : h.toFixed(1);
+    const maintNote = rep.maintenance_seconds > 0
+      ? ` · ${fmtH(maintH)}h maintenance excluded` : '';
+    el.innerHTML =
+      `<span class="badge ${cls}" style="font-size:14px; padding:3px 10px">${pct.toFixed(3)}%</span>` +
+      `<span class="muted" style="margin-left:10px">uptime over the selected window ` +
+      `· up ${fmtH(upH)}h · down ${fmtH(downH)}h${maintNote}</span>`;
+  } catch (e) {
+    el.innerHTML = '<span class="muted">Could not load uptime.</span>';
+  }
+}
+// === sla-summary end ===
 // === latency-chart start ===
 // Per-responder response-time trend, drawn as dependency-free inline SVG so it
 // works under the app's strict CSP (no external chart library allowed).

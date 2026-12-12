@@ -295,13 +295,18 @@ CREATE TABLE IF NOT EXISTS samples (
 CREATE INDEX IF NOT EXISTS idx_samples_responder
     ON samples(responder_id, ts);
 
--- Audit log of enable/disable (and create) events, used both for the audit
--- trail and to exclude "disabled" periods from uptime reports.
+-- Audit log of security-relevant events, used both for the audit trail and to
+-- exclude "disabled" periods from uptime reports. Responder lifecycle events
+-- (created/enabled/disabled/updated) carry a responder_id; events with no
+-- responder context (auth, API-token and settings events, and 'deleted', whose
+-- responder row is gone) use NULL responder_id. `detail` holds non-secret
+-- context only (subject, key names, token id/name) and NEVER a secret.
 CREATE TABLE IF NOT EXISTS audit_events (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
-    responder_id INTEGER NOT NULL,
-    event        TEXT NOT NULL,          -- 'enabled' | 'disabled' | 'created'
+    responder_id INTEGER,                -- NULL for non-responder events
+    event        TEXT NOT NULL,          -- e.g. 'created'|'enabled'|'login_success'
     timestamp    TEXT NOT NULL,
+    detail       TEXT,                   -- non-secret context only; never a secret
     FOREIGN KEY (responder_id) REFERENCES responders(id) ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS idx_audit_responder
@@ -401,6 +406,41 @@ def init_db():
                               ("alert_active", "INTEGER NOT NULL DEFAULT 0")):
             if col not in existing_cols:
                 db.execute(f"ALTER TABLE responders ADD COLUMN {col} {col_type}")
+        # audit_events migrations: add the optional `detail` column and relax a
+        # legacy NOT NULL on `responder_id` so auth/settings/token events (which
+        # have no responder context) can be stored with NULL responder_id.
+        audit_cols = {
+            r["name"]: r for r in db.execute("PRAGMA table_info(audit_events)").fetchall()
+        }
+        if audit_cols and "detail" not in audit_cols:
+            db.execute("ALTER TABLE audit_events ADD COLUMN detail TEXT")
+            audit_cols = {
+                r["name"]: r
+                for r in db.execute("PRAGMA table_info(audit_events)").fetchall()
+            }
+        if audit_cols and audit_cols["responder_id"]["notnull"]:
+            # SQLite can't drop a NOT NULL in place, so rebuild the table,
+            # carrying every column (responder_id values were already valid FKs).
+            db.executescript(
+                """
+                DROP INDEX IF EXISTS idx_audit_responder;
+                ALTER TABLE audit_events RENAME TO _audit_events_migrate;
+                CREATE TABLE audit_events (
+                    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+                    responder_id INTEGER,
+                    event        TEXT NOT NULL,
+                    timestamp    TEXT NOT NULL,
+                    detail       TEXT,
+                    FOREIGN KEY (responder_id) REFERENCES responders(id) ON DELETE CASCADE
+                );
+                INSERT INTO audit_events (id, responder_id, event, timestamp, detail)
+                    SELECT id, responder_id, event, timestamp, detail
+                    FROM _audit_events_migrate;
+                DROP TABLE _audit_events_migrate;
+                CREATE INDEX IF NOT EXISTS idx_audit_responder
+                    ON audit_events(responder_id, timestamp);
+                """
+            )
         hist_cols = {
             r["name"] for r in db.execute("PRAGMA table_info(history)").fetchall()
         }
@@ -425,11 +465,19 @@ def get_setting(db, key, default="false"):
     return row["value"] if row else default
 
 
-def add_audit(db, responder_id, event, ts=None):
-    """Record an enable/disable/create event for a responder."""
+def add_audit(db, responder_id, event, ts=None, detail=None):
+    """Record a security-relevant audit event.
+
+    `responder_id` is the responder for lifecycle events (created/enabled/
+    disabled/updated) or NULL for events with no responder context (auth,
+    API-token, settings, and 'deleted'). `detail` is optional non-secret
+    context (a subject, key names, a token id/name) and MUST NEVER contain a
+    secret, password, token plaintext or token hash. Does not commit.
+    """
     db.execute(
-        "INSERT INTO audit_events (responder_id, event, timestamp) VALUES (?, ?, ?)",
-        (responder_id, event, ts or now_iso()),
+        "INSERT INTO audit_events (responder_id, event, timestamp, detail) "
+        "VALUES (?, ?, ?, ?)",
+        (responder_id, event, ts or now_iso(), detail),
     )
 
 
@@ -2374,9 +2422,11 @@ def update_responder(rid):
             fields["cert_expiry_warn_days"], next_run, now_iso(), rid,
         ),
     )
-    # Audit an enable/disable that happened via the edit form.
+    # Audit an enable/disable that happened via the edit form, plus the edit
+    # itself (field names are not recorded — cert material may be sensitive).
     if fields["enabled"] != int(bool(row["enabled"])):
         add_audit(db, rid, "enabled" if fields["enabled"] else "disabled")
+    add_audit(db, rid, "updated")
     db.commit()
     row = db.execute("SELECT * FROM responders WHERE id=?", (rid,)).fetchone()
     return jsonify(responder_to_dict(row))
@@ -2441,8 +2491,11 @@ def _require_admin():
 
 @app.route("/api/audit", methods=["GET"])
 def global_audit():
-    """Admin-only global audit feed: responder enable/disable/create events across
-    all responders, newest first, with the responder's current alias joined in.
+    """Admin-only global audit feed: security-relevant events (responder
+    create/enable/disable/update/delete, auth login/logout, API-token
+    create/revoke, settings changes) newest first, with the responder's current
+    alias left-joined in (NULL for events with no responder context). `detail`
+    carries non-secret context only.
 
     Query params: `limit` (default AUDIT_FEED_LIMIT_DEFAULT, hard-capped at
     AUDIT_FEED_LIMIT_MAX) and optional `from`/`to` ISO timestamps (parsed with
@@ -2464,7 +2517,7 @@ def global_audit():
     lo = win_start.isoformat() if win_start else ""      # sorts before any ts
     hi = win_end.isoformat() if win_end else "~"         # sorts after any digit-led ts
     rows = db.execute(
-        "SELECT a.id, a.responder_id, a.event, a.timestamp, r.cert_alias "
+        "SELECT a.id, a.responder_id, a.event, a.timestamp, a.detail, r.cert_alias "
         "FROM audit_events a "
         "LEFT JOIN responders r ON r.id = a.responder_id "
         "WHERE a.timestamp >= ? AND a.timestamp <= ? "
@@ -2477,10 +2530,16 @@ def global_audit():
 @app.route("/api/responders/<int:rid>", methods=["DELETE"])
 def delete_responder(rid):
     db = get_db()
+    # Capture the alias before the delete; the responder row (and its own audit
+    # rows, via ON DELETE CASCADE) are gone afterwards, so the 'deleted' event is
+    # recorded with NULL responder_id to survive the cascade.
+    row = db.execute("SELECT cert_alias FROM responders WHERE id=?", (rid,)).fetchone()
     cur = db.execute("DELETE FROM responders WHERE id=?", (rid,))
-    db.commit()
     if cur.rowcount == 0:
         return jsonify({"message": "Not found"}), 404
+    detail = f"#{rid} {row['cert_alias']}" if row else f"#{rid}"
+    add_audit(db, None, "deleted", detail=detail)
+    db.commit()
     return ("", 204)
 
 
@@ -2779,7 +2838,12 @@ def _apply_settings(db, data):
 def put_settings():
     data = request.get_json(silent=True) or {}
     db = get_db()
-    _apply_settings(db, data)
+    written = _apply_settings(db, data)
+    # Audit the change recording the KEY NAMES only — never a value. Some keys
+    # are secret-bearing (e.g. webhook_url may embed a token), so values are
+    # deliberately excluded.
+    if written:
+        add_audit(db, None, "settings_changed", detail=",".join(sorted(written)))
     db.commit()
     return get_settings()
 
@@ -3123,7 +3187,7 @@ init_db()
 # fail-closed policy: if no auth is configured and OCSPMON_ALLOW_OPEN_MODE is not
 # set, init_app raises and the process refuses to start — so the scheduler below
 # never runs on an unauthenticated, network-reachable deployment.
-auth.init_app(app, get_db=get_db, raw_db=raw_db, now_iso=now_iso)
+auth.init_app(app, get_db=get_db, raw_db=raw_db, now_iso=now_iso, add_audit=add_audit)
 
 
 # Registered AFTER auth.init_app so the auth gate's before_request runs first:

@@ -6,6 +6,24 @@ entries under **Unreleased** into a dated version section.
 
 ## Unreleased
 
+- Complete the audit trail (#68): the `audit_events` table (and the admin-only
+  `GET /api/audit` feed) now records the security-relevant actions that shipped
+  unrecorded in #60. Added events: **auth** — `login_success`, `login_failure`
+  and `logout` for both local username/password and OIDC (subject identified the
+  way the app already does — the OIDC stable `sub` claim or the local username;
+  a failed login records the attempted username but **never** the password);
+  **API tokens** — `token_created` and `token_revoked` (logged by token **id and
+  name only**, never the plaintext token or its hash); **settings** —
+  `settings_changed` (recording the changed **key names only**, never the value
+  of any secret-bearing setting such as the webhook URL or SMTP credentials); and
+  **responders** — `updated` (edit) and `deleted`, complementing the existing
+  create/enable/disable events. Events with no responder context use a NULL
+  `responder_id` and already surface in `GET /api/audit` via its left join (no UI
+  change required). A new, optional non-secret `detail` column carries the
+  subject / key names / token id+name and is designed so a secret can never land
+  in the trail. A lightweight migration relaxes the legacy `responder_id NOT NULL`
+  constraint and adds the `detail` column for existing databases.
+
 ## v1.3.2 - 2026-12-12
 
 - Make the non-secret notification config editable in **Settings → Notifications**

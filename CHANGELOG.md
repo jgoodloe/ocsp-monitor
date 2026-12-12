@@ -6,6 +6,20 @@ entries under **Unreleased** into a dated version section.
 
 ## Unreleased
 
+- Make alerting **maintenance-window-aware** (#67). Previously maintenance
+  windows were honoured only in the uptime report math; the notification path
+  (`check_responder` → `compute_alert_transition`) ignored them, so a responder
+  failing inside an active window still fired "down" alerts. Now, when a check's
+  timestamp falls inside an active maintenance window for that responder (or a
+  global window, `responder_id IS NULL`), the outbound notification is suppressed
+  on every channel (email / webhook / Uptime Kuma) AND the flap-suppression state
+  machine is held — `alert_failures`/`alert_active` are not advanced by in-window
+  checks, so a window ending can't unleash a backlog of delayed alerts. Window
+  membership reuses the same storage and semantics as the uptime path (new
+  `_in_maintenance` helper). The check itself still runs and history/samples are
+  still recorded. With no windows defined, alerting behaviour is unchanged
+  (fail-safe).
+
 ## v1.3.2 - 2026-12-12
 
 - Make the non-secret notification config editable in **Settings → Notifications**

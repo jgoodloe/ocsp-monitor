@@ -1532,9 +1532,22 @@ def check_responder(db, row):
     prev_failures = (row["alert_failures"] or 0) if "alert_failures" in keys else 0
     prev_alert_active = bool(row["alert_active"]) if "alert_active" in keys else False
     is_failing = result.status != "Valid"
-    new_failures, new_alert_active, alert_event = compute_alert_transition(
-        prev_failures, prev_alert_active, is_failing,
-        resolve_alert_failure_threshold(db))
+    if _in_maintenance(db, rid, now):
+        # Issue #67: this check falls inside an active maintenance window for the
+        # responder (or a global window). Suppress any outbound notification AND
+        # hold the flap-suppression state machine: in-window checks do not advance
+        # alert_failures/alert_active, so the window ending cannot trigger a
+        # delayed alert storm. The check itself still ran and history/samples are
+        # recorded below exactly as normal.
+        new_failures, new_alert_active, alert_event = (
+            prev_failures, prev_alert_active, None)
+        if debug:
+            log.info("[Worker] '%s' (id=%s) in maintenance window; "
+                     "alert state held, notifications suppressed", alias, rid)
+    else:
+        new_failures, new_alert_active, alert_event = compute_alert_transition(
+            prev_failures, prev_alert_active, is_failing,
+            resolve_alert_failure_threshold(db))
 
     db.execute(
         """UPDATE responders
@@ -1751,6 +1764,31 @@ def _maintenance_intervals(db, rid, win_start, win_end):
         if s and e:
             spans.append((s, e))
     return _clip_intervals(spans, win_start, win_end)
+
+
+def _in_maintenance(db, rid, ts):
+    """True when ``ts`` falls inside an active maintenance window for responder
+    ``rid`` (or a global window, ``responder_id IS NULL``).
+
+    Reuses the same storage and membership semantics as the uptime path (see
+    ``_maintenance_intervals``): a window ``[start_ts, end_ts]`` covers ``ts``
+    when ``start_ts <= ts <= end_ts``. ``ts`` is a timezone-aware UTC datetime.
+    Windows with unparseable bounds are ignored, so a malformed row can never
+    suppress an alert, and with no windows defined this is always False — making
+    the alerting path identical to before (fail-safe / fail-closed).
+    """
+    if ts is None:
+        return False
+    rows = db.execute(
+        "SELECT start_ts, end_ts FROM maintenance_windows "
+        "WHERE responder_id=? OR responder_id IS NULL",
+        (rid,),
+    ).fetchall()
+    for r in rows:
+        s, e = _parse_ts(r["start_ts"]), _parse_ts(r["end_ts"])
+        if s and e and s <= ts <= e:
+            return True
+    return False
 
 
 def _status_segments(db, rid, win_start, win_end):

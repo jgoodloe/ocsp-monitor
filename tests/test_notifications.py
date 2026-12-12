@@ -1,8 +1,14 @@
 """Tests for issue 36 (pluggable notification channels): transition detection,
-flap suppression, and the email/webhook sinks' fail-safe/no-op behaviour."""
+flap suppression, and the email/webhook sinks' fail-safe/no-op behaviour.
+
+Also covers issue #67 (maintenance-window-aware alerting): a failing check
+inside an active maintenance window must suppress the outbound notification AND
+hold the flap-suppression state machine, while out-of-window checks alert as
+before."""
 import json
 import os
 import importlib.util
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -459,3 +465,169 @@ def test_notifications_test_endpoint_reports_per_channel(m, monkeypatch):
         assert "TESTTOKEN" not in json.dumps(r.get_json())
     finally:
         _reset_notify_settings(m)
+
+
+# --------------------------------------------------------------------------- #
+# Issue #67: maintenance-window-aware alerting. A failing check inside an active
+# maintenance window suppresses the notification AND holds the flap-suppression
+# state (alert_failures/alert_active unchanged), so the window ending cannot
+# unleash a delayed alert storm. Out-of-window checks alert exactly as before.
+# --------------------------------------------------------------------------- #
+_MW_PEM = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----"
+
+
+def _seed_mw_responder(m, db, status="Valid", alert_failures=0, alert_active=0):
+    now = m.now_iso()
+    cur = db.execute(
+        "INSERT INTO responders (cert_alias, cert_pem, issuer_pem, status, "
+        "alert_failures, alert_active, created_at, updated_at) "
+        "VALUES (?,?,?,?,?,?,?,?)",
+        ("mw-test", _MW_PEM, _MW_PEM, status, alert_failures, alert_active, now, now),
+    )
+    rid = cur.lastrowid
+    db.commit()
+    return rid, db.execute("SELECT * FROM responders WHERE id=?", (rid,)).fetchone()
+
+
+def _add_window(m, db, rid, start, end):
+    db.execute(
+        "INSERT INTO maintenance_windows "
+        "(responder_id, start_ts, end_ts, comment, created_at) VALUES (?,?,?,?,?)",
+        (rid, start.isoformat(), end.isoformat(), "mw", m.now_iso()),
+    )
+    db.commit()
+
+
+def _cleanup_mw(db, rid):
+    for tbl in ("history", "samples"):
+        db.execute(f"DELETE FROM {tbl} WHERE responder_id=?", (rid,))  # nosec B608
+    # Clear this responder's windows AND any global (NULL) windows a test added,
+    # so nothing leaks into the next test on the shared module DB.
+    db.execute(
+        "DELETE FROM maintenance_windows WHERE responder_id=? OR responder_id IS NULL",
+        (rid,))
+    db.execute("DELETE FROM responders WHERE id=?", (rid,))
+    db.commit()
+
+
+def _patch_check(m, monkeypatch, failing=True):
+    """Force a failing (or healthy) OCSP result, threshold 1, and capture any
+    dispatched notification; neutralise the Kuma push."""
+    status = "Error" if failing else "Valid"
+    monkeypatch.setattr(
+        m, "run_ocsp_check",
+        lambda *a, **k: m.OCSPResult(status, "synthetic", response_ms=5))
+    monkeypatch.setattr(m, "resolve_alert_failure_threshold", lambda db=None: 1)
+    monkeypatch.setattr(m, "push_to_uptime_kuma", lambda *a, **k: None)
+    events = []
+    monkeypatch.setattr(
+        m, "dispatch_notifications",
+        lambda *a, **k: events.append(a[1]))  # a[1] is the alert_event
+    return events
+
+
+def test_helper_in_maintenance_membership(m):
+    """_in_maintenance: no window -> False; covering window -> True (per-responder
+    and global NULL); non-covering window -> False."""
+    db = m.raw_db()
+    rid, _ = _seed_mw_responder(m, db)
+    now = datetime.now(timezone.utc)
+    try:
+        assert m._in_maintenance(db, rid, now) is False  # fail-safe: no windows
+        _add_window(m, db, rid, now - timedelta(hours=1), now + timedelta(hours=1))
+        assert m._in_maintenance(db, rid, now) is True
+        db.execute("DELETE FROM maintenance_windows WHERE responder_id=?", (rid,))
+        # A past window must not match a present timestamp.
+        _add_window(m, db, rid, now - timedelta(hours=2), now - timedelta(hours=1))
+        assert m._in_maintenance(db, rid, now) is False
+        db.execute("DELETE FROM maintenance_windows")
+        db.commit()
+        # Global window (responder_id IS NULL) covers every responder.
+        db.execute(
+            "INSERT INTO maintenance_windows "
+            "(responder_id, start_ts, end_ts, comment, created_at) "
+            "VALUES (NULL,?,?,?,?)",
+            ((now - timedelta(hours=1)).isoformat(),
+             (now + timedelta(hours=1)).isoformat(), "global", m.now_iso()))
+        db.commit()
+        assert m._in_maintenance(db, rid, now) is True
+    finally:
+        _cleanup_mw(db, rid)
+        db.close()
+
+
+def test_in_window_failure_suppresses_and_holds_state(m, monkeypatch):
+    db = m.raw_db()
+    # Start mid-flap (2 prior failures, not yet alerting) to prove the state is
+    # held, not advanced, by an in-window failing check.
+    rid, row = _seed_mw_responder(m, db, alert_failures=2, alert_active=0)
+    now = datetime.now(timezone.utc)
+    try:
+        _add_window(m, db, rid, now - timedelta(hours=1), now + timedelta(hours=1))
+        events = _patch_check(m, monkeypatch, failing=True)
+        m.check_responder(db, row)
+        after = db.execute(
+            "SELECT alert_failures, alert_active, status FROM responders WHERE id=?",
+            (rid,)).fetchone()
+        # No notification on any channel...
+        assert events == []
+        # ...and alert state is unchanged from before the check.
+        assert after["alert_failures"] == 2
+        assert after["alert_active"] == 0
+        # The check still ran: the status change was recorded in history.
+        assert after["status"] == "Error"
+        hist = db.execute(
+            "SELECT COUNT(*) c FROM history WHERE responder_id=?", (rid,)).fetchone()
+        samp = db.execute(
+            "SELECT COUNT(*) c FROM samples WHERE responder_id=?", (rid,)).fetchone()
+        assert hist["c"] == 1 and samp["c"] == 1
+    finally:
+        _cleanup_mw(db, rid)
+        db.close()
+
+
+def test_out_of_window_failure_fires_alert(m, monkeypatch):
+    db = m.raw_db()
+    rid, row = _seed_mw_responder(m, db, alert_failures=0, alert_active=0)
+    now = datetime.now(timezone.utc)
+    try:
+        # A window entirely in the past must not suppress a present failure.
+        _add_window(m, db, rid, now - timedelta(hours=2), now - timedelta(hours=1))
+        events = _patch_check(m, monkeypatch, failing=True)
+        m.check_responder(db, row)
+        after = db.execute(
+            "SELECT alert_failures, alert_active FROM responders WHERE id=?",
+            (rid,)).fetchone()
+        # Threshold 1 -> a single out-of-window failure alerts and advances state.
+        assert events == ["down"]
+        assert after["alert_failures"] == 1
+        assert after["alert_active"] == 1
+    finally:
+        _cleanup_mw(db, rid)
+        db.close()
+
+
+def test_global_null_window_suppresses(m, monkeypatch):
+    db = m.raw_db()
+    rid, row = _seed_mw_responder(m, db, alert_failures=0, alert_active=0)
+    now = datetime.now(timezone.utc)
+    try:
+        # Global window (responder_id IS NULL) must suppress this responder too.
+        db.execute(
+            "INSERT INTO maintenance_windows "
+            "(responder_id, start_ts, end_ts, comment, created_at) "
+            "VALUES (NULL,?,?,?,?)",
+            ((now - timedelta(hours=1)).isoformat(),
+             (now + timedelta(hours=1)).isoformat(), "global", m.now_iso()))
+        db.commit()
+        events = _patch_check(m, monkeypatch, failing=True)
+        m.check_responder(db, row)
+        after = db.execute(
+            "SELECT alert_failures, alert_active FROM responders WHERE id=?",
+            (rid,)).fetchone()
+        assert events == []
+        assert after["alert_failures"] == 0
+        assert after["alert_active"] == 0
+    finally:
+        _cleanup_mw(db, rid)
+        db.close()

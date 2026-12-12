@@ -6,6 +6,17 @@ entries under **Unreleased** into a dated version section.
 
 ## Unreleased
 
+- Serialize a responder's checks with a per-id lock so a manual on-demand
+  `/check` can no longer race the scheduler (or another manual check) for the
+  same responder (#70). Previously a concurrent same-id check could double-run
+  the network probe, append duplicate history/sample rows, and race the
+  `alert_failures`/`alert_active` flap-suppression bookkeeping. `check_responder`
+  now acquires the responder's lock and re-reads the row inside it, so a check
+  that waited acts on the latest alert/config state instead of a stale snapshot
+  (lost-update avoidance). Different responder ids use distinct locks and still
+  run concurrently; the lock registry is pruned back to empty as checks finish,
+  so it cannot grow unbounded.
+
 ## v1.3.2 - 2026-12-12
 
 - Make the non-secret notification config editable in **Settings → Notifications**

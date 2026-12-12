@@ -15,7 +15,7 @@ environment (auth/metrics config is read from the environment at startup).
 import os
 import importlib.util
 from contextlib import closing
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -124,6 +124,50 @@ def test_metrics_endpoint_content_type_and_body(tmp_path):
     assert "# TYPE ocspmon_responder_up gauge" in text
     assert 'alias="live"' in text
     assert text.endswith("\n")
+
+
+# --------------------------------------------------------------------------- #
+# Uptime-ratio gauge (#71)
+# --------------------------------------------------------------------------- #
+def test_render_metrics_uptime_ratio_gauge(tmp_path):
+    mod = load_app(tmp_path, OCSPMON_ALLOW_OPEN_MODE="true")
+    now = datetime(2026, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
+    rows = [
+        {"id": 1, "cert_alias": "a", "status": "Valid", "response_ms": 5,
+         "last_run": None, "enabled": 1},
+        {"id": 2, "cert_alias": "b", "status": "Valid", "response_ms": 5,
+         "last_run": None, "enabled": 1},
+    ]
+    body = mod.render_metrics(rows, now, uptime_ratios={1: 0.99987, 2: None},
+                              uptime_window_hours=24)
+    assert "# HELP ocspmon_responder_uptime_ratio " in body
+    assert "# TYPE ocspmon_responder_uptime_ratio gauge" in body
+    assert "trailing 24h window" in body
+    # A present ratio is emitted (rounded to 6 dp); a None ratio emits nothing.
+    assert 'ocspmon_responder_uptime_ratio{responder="1",alias="a"} 0.99987' in body
+    assert 'ocspmon_responder_uptime_ratio{responder="2"' not in body
+
+
+def test_metrics_endpoint_uptime_ratio_integration(tmp_path):
+    """End-to-end: a responder Valid for the whole window reports ratio 1;
+    a responder with no history in the window emits no uptime sample."""
+    mod = load_app(tmp_path, OCSPMON_ALLOW_OPEN_MODE="true")
+    rid = _seed(mod, "up", "Valid", 10, mod.now_iso())
+    _seed(mod, "nodata", "Unknown", None, None)
+    # Seed a 'Valid' status that predates the 24h window so the whole window is up.
+    old = (datetime.now(timezone.utc) - timedelta(days=2)).isoformat()
+    with closing(mod.raw_db()) as db:
+        db.execute(
+            "INSERT INTO history (responder_id, status, message, timestamp) "
+            "VALUES (?,?,?,?)", (rid, "Valid", "ok", old))
+        db.commit()
+    text = client_for(mod).get("/metrics").get_data(as_text=True)
+    assert "# TYPE ocspmon_responder_uptime_ratio gauge" in text
+    assert f'ocspmon_responder_uptime_ratio{{responder="{rid}",alias="up"}} 1' in text
+    # The 'nodata' responder has no window data -> no uptime sample for it.
+    uptime_lines = [l for l in text.splitlines()
+                    if l.startswith("ocspmon_responder_uptime_ratio{")]
+    assert uptime_lines and all('alias="nodata"' not in l for l in uptime_lines)
 
 
 # --------------------------------------------------------------------------- #

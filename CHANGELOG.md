@@ -6,6 +6,8 @@ entries under **Unreleased** into a dated version section.
 
 ## Unreleased
 
+## v1.5.1 - 2026-12-12
+
 - Security hardening batch (defense-in-depth; derived from an audit against the
   Arcanum-Sec `sec-context` AI-code anti-pattern catalog):
   - **Request-body cap** (CWE-770): a global `MAX_CONTENT_LENGTH` (configurable

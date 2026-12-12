@@ -6,6 +6,12 @@ entries under **Unreleased** into a dated version section.
 
 ## Unreleased
 
+- Harden `validate_outbound_url` against a malformed/out-of-range port (#69).
+  `urlsplit(...).port` parses on access and raises `ValueError` for ports like
+  `:abc`, `:99999` or `:-1`; the port is now read defensively and rejected with
+  `UnsafeURLError("invalid port")`, so such URLs return a clean policy error
+  instead of 500ing the request handler. Valid and absent ports are unchanged.
+
 ## v1.3.2 - 2026-12-12
 
 - Make the non-secret notification config editable in **Settings → Notifications**

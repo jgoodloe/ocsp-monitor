@@ -77,6 +77,18 @@ def test_validate_blocks_unsafe(fake_dns, m, url):
         m.validate_outbound_url(url)
 
 
+@pytest.mark.parametrize("url", [
+    "http://public.test:abc/x",    # non-numeric port
+    "http://public.test:99999/x",  # out of range (> 65535)
+    "http://public.test:-1/x",     # negative
+])
+def test_validate_malformed_port_raises_unsafe_url_error(fake_dns, m, url):
+    """A malformed/out-of-range port makes urlsplit(...).port raise ValueError on
+    access; it must surface as UnsafeURLError, not an unhandled 500."""
+    with pytest.raises(m.UnsafeURLError):
+        m.validate_outbound_url(url)
+
+
 # --------------------------------------------------------------------------- #
 # SSRF: the pinned adapter connects to the vetted IP, preserving Host/TLS name
 # --------------------------------------------------------------------------- #

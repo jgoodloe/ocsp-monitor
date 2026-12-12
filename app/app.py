@@ -502,9 +502,17 @@ def validate_outbound_url(url):
     if not hostname:
         raise UnsafeURLError("missing host")
 
+    # urlsplit parses the port lazily on access and raises ValueError for a
+    # malformed / out-of-range port (e.g. :abc, :99999, :-1); surface it as a
+    # clean policy rejection rather than letting it 500 the request handler.
+    try:
+        port = parts.port or 0
+    except ValueError:
+        raise UnsafeURLError("invalid port")
+
     # Resolve every address the host maps to and check each one.
     try:
-        infos = socket.getaddrinfo(hostname, parts.port or 0, proto=socket.IPPROTO_TCP)
+        infos = socket.getaddrinfo(hostname, port, proto=socket.IPPROTO_TCP)
     except socket.gaierror as e:
         raise UnsafeURLError(f"hostname does not resolve: {e}")
 

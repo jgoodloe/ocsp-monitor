@@ -65,7 +65,7 @@
   }
   .modal h2 { margin: 0 0 16px; font-size: 16px; }
   label { display: block; font-size: 12px; color: var(--muted); margin: 12px 0 4px; font-weight: 600; }
-  input[type=text], input[type=number], input[type=url], textarea {
+  input[type=text], input[type=number], input[type=url], textarea, select {
     width: 100%; background: var(--bg); border: 1px solid var(--border); border-radius: 6px;
     color: var(--text); padding: 9px 10px; font-size: 13px; font-family: inherit;
   }
@@ -199,6 +199,14 @@
       <span class="muted">— only used by the “Subject-cert expiry” test; blank inherits the global default, 0 disables it</span></label>
     <input type="number" id="f_certexp" min="0" placeholder="inherit global default">
 
+    <label style="margin-top:14px">OCSP CertID hash
+      <span class="muted">— RFC 6960 identifier for the request; SHA-1 is the default, choose SHA-256 only if the responder supports it</span></label>
+    <select id="f_certidhash">
+      <option value="">Use the global default</option>
+      <option value="sha1">SHA-1 (default)</option>
+      <option value="sha256">SHA-256</option>
+    </select>
+
     <div class="errors" id="formErrors"></div>
     <div class="modal-actions">
       <button class="secondary" onclick="closeForm()">Cancel</button>
@@ -254,6 +262,12 @@
     <label style="margin-top:16px">Default certificate expiry lead time (days)
       <span class="muted">— used by the “Subject-cert expiry” test; 0 disables it</span></label>
     <input type="number" id="s_certexp" min="0" placeholder="0">
+    <label style="margin-top:16px">Default OCSP CertID hash
+      <span class="muted">— RFC 6960 request identifier; applied to responders set to inherit</span></label>
+    <select id="s_certidhash">
+      <option value="sha1">SHA-1 (default)</option>
+      <option value="sha256">SHA-256</option>
+    </select>
     <!-- BEGIN notify-ui -->
     <h2 style="margin-top:24px;font-size:1.05rem">Notifications</h2>
     <div class="muted small" style="margin-bottom:6px">
@@ -549,7 +563,7 @@ async function load() {
       tr.innerHTML = `
         <td><b>${esc(r.cert_alias)}</b>${r.enabled ? '' : ' <span class="muted small">(disabled)</span>'}</td>
         <td><span class="badge ${r.status}">${r.status}</span></td>
-        <td class="muted small">${esc(r.last_message || '')}${testPills(r.last_checks)}</td>
+        <td class="muted small">${esc(r.last_message || '')}${certIdPill(r)}${testPills(r.last_checks)}</td>
         <td class="small">${r.response_ms != null ? r.response_ms + ' ms' : '—'}</td>
         <td class="small">${fmt(r.next_update)}</td>
         <td class="small">${fmt(r.last_run)}</td>
@@ -568,6 +582,13 @@ async function load() {
 }
 function esc(s) { return (s||'').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
 
+// Opt-in signal: show a neutral pill only when a responder issues a SHA-256
+// CertID. SHA-1 is the RFC 6960 default, so the common case stays uncluttered.
+function certIdPill(r) {
+  if ((r.cert_id_hash || '') !== 'sha256') return '';
+  return `<div style="margin-top:4px"><span class="pill skip" title="This responder issues its OCSP request with a SHA-256 CertID.">SHA-256 CertID</span></div>`;
+}
+
 function testPills(checks) {
   if (!checks || !checks.length) return '';
   const pills = checks.map(c =>
@@ -579,7 +600,7 @@ function testPills(checks) {
 function openForm() {
   editingId = null;
   document.getElementById('formTitle').textContent = 'Add responder';
-  ['f_alias','f_cert','f_issuer','f_uri','f_kuma','f_resptime','f_certexp'].forEach(i => document.getElementById(i).value = '');
+  ['f_alias','f_cert','f_issuer','f_uri','f_kuma','f_resptime','f_certexp','f_certidhash'].forEach(i => document.getElementById(i).value = '');
   document.getElementById('f_kuma').placeholder = 'https://status.example.com/api/push/TOKEN';
   document.getElementById('f_freq').value = 60;
   document.getElementById('f_enabled').checked = true;
@@ -608,6 +629,7 @@ function populateForm(r) {
   document.getElementById('f_enabled').checked = r.enabled;
   document.getElementById('f_resptime').value = (r.response_time_ms == null ? '' : r.response_time_ms);
   document.getElementById('f_certexp').value = (r.cert_expiry_warn_days == null ? '' : r.cert_expiry_warn_days);
+  document.getElementById('f_certidhash').value = r.cert_id_hash || '';
   const inherit = (r.tests == null);
   document.getElementById('f_tests_inherit').checked = inherit;
   renderTestChecks('f_tests_box', 'f_t_', inherit ? globalDefaultTests : r.tests);
@@ -664,6 +686,8 @@ async function saveForm() {
     // '' => inherit the global default lead time; a number => this responder's own.
     cert_expiry_warn_days: document.getElementById('f_certexp').value === ''
       ? null : parseInt(document.getElementById('f_certexp').value),
+    // '' => inherit the global default CertID hash; 'sha1'/'sha256' => this responder's own.
+    cert_id_hash: document.getElementById('f_certidhash').value || null,
   };
   const btn = document.getElementById('saveBtn');
   btn.disabled = true;
@@ -737,6 +761,7 @@ async function openSettings() {
   document.getElementById('s_resptime').value = s.default_response_time_ms || '';
   document.getElementById('s_certexp').value =
     (s.default_cert_expiry_warn_days == null ? '' : s.default_cert_expiry_warn_days);
+  document.getElementById('s_certidhash').value = s.default_cert_id_hash || 'sha1';
   // === notify-ui start ===
   document.getElementById('s_alert_threshold').value = s.alert_failure_threshold || '';
   // The webhook URL is masked in GET responses; reveal the real value on demand
@@ -769,6 +794,7 @@ async function saveSettings() {
     default_tests: selectedTests('s_tests_box'),
     default_response_time_ms: parseInt(document.getElementById('s_resptime').value) || 2000,
     default_cert_expiry_warn_days: parseInt(document.getElementById('s_certexp').value) || 0,
+    default_cert_id_hash: document.getElementById('s_certidhash').value || 'sha1',
     // === notify-ui start ===
     alert_failure_threshold: parseInt(document.getElementById('s_alert_threshold').value) || 3,
     webhook_url: document.getElementById('s_webhook_url').value.trim(),
@@ -825,6 +851,7 @@ async function saveSettingsSilent() {
     default_tests: selectedTests('s_tests_box'),
     default_response_time_ms: parseInt(document.getElementById('s_resptime').value) || 2000,
     default_cert_expiry_warn_days: parseInt(document.getElementById('s_certexp').value) || 0,
+    default_cert_id_hash: document.getElementById('s_certidhash').value || 'sha1',
     alert_failure_threshold: parseInt(document.getElementById('s_alert_threshold').value) || 3,
     webhook_url: document.getElementById('s_webhook_url').value.trim(),
     smtp_host: document.getElementById('s_smtp_host').value.trim(),

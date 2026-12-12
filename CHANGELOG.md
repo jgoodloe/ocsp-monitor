@@ -6,6 +6,14 @@ entries under **Unreleased** into a dated version section.
 
 ## Unreleased
 
+- Add a **response-time trend chart** to the responder History view (#57): the
+  per-check latency series from `GET /api/responders/{id}/response-times` is now
+  drawn as a dependency-free inline SVG line chart (ms on the y-axis, a
+  selectable 24h/7d/30d window, per-sample dots that turn red on a non-`Valid`
+  check, an empty state, and an accessible `role="img"`/`aria-label` summary).
+  UI only — no backend change; renders under the app's strict CSP with no
+  external chart library.
+
 ## v1.3.1 - 2026-12-11
 
 - Document how to reach the machine-facing APIs (Prometheus `/metrics`, the

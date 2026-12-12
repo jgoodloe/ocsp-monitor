@@ -205,6 +205,19 @@
 <div class="overlay" id="histOverlay">
   <div class="modal">
     <h2 id="histTitle">History</h2>
+    <!-- BEGIN latency-chart -->
+    <div id="latencySection" style="margin:0 0 18px">
+      <div style="display:flex; justify-content:space-between; align-items:baseline; gap:10px; margin-bottom:6px">
+        <h3 style="margin:0; font-size:13px; color:var(--muted); text-transform:uppercase; letter-spacing:.03em">Response time (ms)</h3>
+        <select id="latWindow" style="width:auto; background:var(--bg); border:1px solid var(--border); border-radius:6px; color:var(--text); padding:5px 8px; font-size:12px; font-family:inherit" onchange="renderLatencyChart()" aria-label="Latency chart time window">
+          <option value="24">Last 24 hours</option>
+          <option value="168" selected>Last 7 days</option>
+          <option value="720">Last 30 days</option>
+        </select>
+      </div>
+      <div id="latBody" class="small"></div>
+    </div>
+    <!-- END latency-chart -->
     <div id="histBody" class="small"></div>
     <div class="modal-actions">
       <button class="secondary" onclick="closeHist()">Close</button>
@@ -573,6 +586,9 @@ async function showHist(id) {
   const body = document.getElementById('histBody');
   body.innerHTML = '<span class="muted">Loading…</span>';
   document.getElementById('histOverlay').classList.add('open');
+  // === latency-chart start ===
+  renderLatencyChart(id);
+  // === latency-chart end ===
   const res = await fetch(API('/responders/' + id + '/history?limit=100'));
   const data = await res.json();
   if (!data.length) { body.innerHTML = '<span class="muted">No status changes recorded yet.</span>'; return; }
@@ -829,6 +845,96 @@ async function init() {
 }
 init();
 setInterval(load, 15000);  // poll for live status
+
+// === latency-chart start ===
+// Per-responder response-time trend, drawn as dependency-free inline SVG so it
+// works under the app's strict CSP (no external chart library allowed).
+let latResponderId = null;
+
+async function renderLatencyChart(id) {
+  if (id !== undefined && id !== null) latResponderId = id;
+  const rid = latResponderId;
+  const body = document.getElementById('latBody');
+  if (rid == null || !body) return;
+  const hours = parseInt(document.getElementById('latWindow').value) || 168;
+  const to = new Date();
+  const from = new Date(Date.now() - hours * 3600 * 1000);
+  const qs = new URLSearchParams({ from: from.toISOString(), to: to.toISOString() });
+  body.innerHTML = '<span class="muted">Loading…</span>';
+  try {
+    const res = await fetch(API('/responders/' + rid + '/response-times?' + qs.toString()));
+    if (!res.ok) { body.innerHTML = '<span class="muted">Could not load response times.</span>'; return; }
+    const data = await res.json();
+    body.innerHTML = latencyChartSvg(data.samples || [], from, to);
+  } catch (e) {
+    body.innerHTML = '<span class="muted">Could not load response times.</span>';
+  }
+}
+
+// "Nice" upper bound for an axis so ticks land on round numbers.
+function latNiceCeil(v) {
+  if (!(v > 0)) return 1;
+  const pow = Math.pow(10, Math.floor(Math.log10(v)));
+  const n = v / pow;
+  const m = n <= 1 ? 1 : n <= 2 ? 2 : n <= 5 ? 5 : 10;
+  return m * pow;
+}
+
+function latencyChartSvg(samples, from, to) {
+  const pts = (samples || []).filter(s => typeof s.response_ms === 'number' && isFinite(s.response_ms));
+  if (!pts.length) {
+    return '<div class="muted" style="padding:16px 0; text-align:center">No response-time samples in this window.</div>';
+  }
+  const vals = pts.map(s => s.response_ms);
+  const maxV = Math.max(...vals), minV = Math.min(...vals);
+  const avg = Math.round(vals.reduce((a, b) => a + b, 0) / vals.length);
+  const yMax = latNiceCeil(maxV);
+  const t0 = from.getTime(), t1 = to.getTime(), tSpan = Math.max(1, t1 - t0);
+
+  // Geometry (viewBox units; the SVG scales to its container width).
+  const W = 640, H = 200, mL = 48, mR = 12, mT = 12, mB = 28;
+  const pw = W - mL - mR, ph = H - mT - mB;
+  const xOf = ts => { const t = new Date(ts).getTime(); return mL + pw * Math.min(1, Math.max(0, (t - t0) / tSpan)); };
+  const yOf = v => mT + ph * (1 - v / (yMax || 1));
+
+  // Horizontal gridlines + y labels (0 .. yMax in 4 steps).
+  let grid = '';
+  for (let i = 0; i <= 4; i++) {
+    const v = (yMax * i) / 4, y = yOf(v);
+    grid += `<line x1="${mL}" y1="${y.toFixed(1)}" x2="${W - mR}" y2="${y.toFixed(1)}" stroke="var(--border)" stroke-width="1"/>`;
+    grid += `<text x="${mL - 6}" y="${(y + 3).toFixed(1)}" text-anchor="end" font-size="10" fill="var(--muted)">${Math.round(v)}</text>`;
+  }
+
+  // X axis labels: start, middle, end of the window.
+  const fmtX = ms => { const d = new Date(ms); return (t1 - t0) <= 48 * 3600 * 1000 ? d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : d.toLocaleDateString(); };
+  const xLabels =
+    `<text x="${mL}" y="${H - 8}" text-anchor="start" font-size="10" fill="var(--muted)">${esc(fmtX(t0))}</text>` +
+    `<text x="${(mL + (W - mR)) / 2}" y="${H - 8}" text-anchor="middle" font-size="10" fill="var(--muted)">${esc(fmtX((t0 + t1) / 2))}</text>` +
+    `<text x="${W - mR}" y="${H - 8}" text-anchor="end" font-size="10" fill="var(--muted)">${esc(fmtX(t1))}</text>`;
+
+  // The trend line + per-sample dots (red when that check did not pass).
+  const coords = pts.map(s => [xOf(s.ts), yOf(s.response_ms)]);
+  const poly = coords.map(c => `${c[0].toFixed(1)},${c[1].toFixed(1)}`).join(' ');
+  const line = coords.length > 1
+    ? `<polyline points="${poly}" fill="none" stroke="var(--accent)" stroke-width="1.5"/>`
+    : '';
+  const dots = pts.map((s, i) => {
+    const bad = s.status && s.status !== 'Valid';
+    return `<circle cx="${coords[i][0].toFixed(1)}" cy="${coords[i][1].toFixed(1)}" r="2.5" fill="${bad ? 'var(--bad)' : 'var(--accent)'}"><title>${esc(fmt(s.ts))} — ${s.response_ms} ms${bad ? ' (' + esc(s.status) + ')' : ''}</title></circle>`;
+  }).join('');
+
+  const label = `Response-time trend: ${pts.length} samples, minimum ${minV} ms, maximum ${maxV} ms, average ${avg} ms.`;
+  const summary = `<div class="muted" style="margin-top:6px">${pts.length} samples · min ${minV} ms · avg ${avg} ms · max ${maxV} ms</div>`;
+
+  return `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="${esc(label)}" ` +
+    `style="width:100%; height:auto; display:block; background:var(--bg); border:1px solid var(--border); border-radius:6px">` +
+    `<title>Response time (ms)</title><desc>${esc(label)}</desc>` +
+    grid +
+    `<line x1="${mL}" y1="${mT}" x2="${mL}" y2="${H - mB}" stroke="var(--border)" stroke-width="1"/>` +
+    xLabels + line + dots +
+    `</svg>` + summary;
+}
+// === latency-chart end ===
 </script>
 </body>
 </html>

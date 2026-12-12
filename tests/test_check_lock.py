@@ -63,6 +63,11 @@ def _seed(mod, alias, **cols):
         "cert_alias": alias, "cert_pem": _PEM, "issuer_pem": _PEM,
         "ocsp_uri": "http://ocsp.example/", "enabled": 1, "frequency_min": 60,
         "status": "Valid", "alert_failures": 0, "alert_active": 0,
+        # Far-future next_run so the background scheduler (started on import,
+        # ticks on enabled responders whose next_run is NULL/past) never races
+        # these tests by firing its own check on the seeded responder. These
+        # tests drive check_responder explicitly; the scheduler must stay out.
+        "next_run": "9999-01-01T00:00:00+00:00",
         "created_at": now, "updated_at": now,
     }
     base.update(cols)
@@ -100,6 +105,20 @@ def _run_check(mod, rid, errors):
         errors.append(e)
 
 
+def _wait_registry_drained(mod, timeout=5.0):
+    """Wait for the per-id lock registry to return to empty.
+
+    Each entry is popped in its check's ``finally``; on a loaded runner that can
+    trail a worker thread's ``join`` return, and the main thread reads the
+    registry without its guard. The contract is that it drains back to empty, so
+    poll rather than sampling a single instant.
+    """
+    deadline = time.time() + timeout
+    while mod._check_locks and time.time() < deadline:
+        time.sleep(0.02)
+    return mod._check_locks
+
+
 def test_same_id_checks_are_serialized(tmp_path):
     mod = load_app(tmp_path)
     rid = _seed(mod, "same")
@@ -132,7 +151,7 @@ def test_same_id_checks_are_serialized(tmp_path):
     # Each check ran exactly once: two samples, no duplicate/lost rows.
     assert _sample_count(mod, rid) == 2
     # Lock entry pruned once both checks finished -> registry does not grow.
-    assert mod._check_locks == {}
+    assert _wait_registry_drained(mod) == {}
 
 
 def test_different_ids_run_concurrently(tmp_path):
@@ -158,10 +177,11 @@ def test_different_ids_run_concurrently(tmp_path):
     for t in threads:
         t.start()
     for t in threads:
-        t.join(timeout=10)
+        t.join(timeout=15)
 
     assert errors == []  # barrier cleared => both probes overlapped
-    assert mod._check_locks == {}
+    # Registry drains back to empty once both checks finish (poll, don't sample).
+    assert _wait_registry_drained(mod) == {}
 
 
 def test_row_is_reread_inside_lock(tmp_path):

@@ -28,7 +28,7 @@ import sqlite3
 import threading
 import time
 import logging
-from contextlib import closing
+from contextlib import closing, contextmanager
 from email.message import EmailMessage
 import re
 from datetime import datetime, timezone, timedelta
@@ -1508,7 +1508,83 @@ def resolve_cert_expiry_warn_days(db, row):
         return DEFAULT_CERT_EXPIRY_WARN_DAYS
 
 
+# --------------------------------------------------------------------------- #
+# Per-responder check serialization
+# --------------------------------------------------------------------------- #
+# A manual on-demand /check can race the scheduler (or another manual check)
+# for the SAME responder, double-running the network probe, appending duplicate
+# history/sample rows, and racing the alert_failures/alert_active
+# flap-suppression bookkeeping. One Lock per responder id serializes a single
+# responder's checks while letting different responders run concurrently (so we
+# deliberately avoid a single global check lock).
+_check_locks_guard = threading.Lock()
+# responder_id -> [Lock, waiter_count]. An entry is dropped once no check holds
+# or waits on it (waiter_count == 0), so the map is bounded by the number of
+# in-flight/queued checks and can never grow without limit (CWE-770). The
+# waiter count is maintained under the guard, so an entry that is in use is
+# never evicted and two checks for one id always share the same Lock.
+_check_locks = {}
+# Safety-belt hard cap: if the live map ever reached this many distinct ids
+# (would require that many concurrent checks), refuse to grow it silently.
+_CHECK_LOCKS_MAX = 100_000
+
+
+@contextmanager
+def _responder_check_lock(rid):
+    """Hold the per-responder check lock for `rid` for the duration of the block.
+
+    Fetches (creating on first use) the single Lock object shared by all checks
+    of this responder id, under a global guard so concurrent callers agree on
+    one Lock. A waiter count tracked under the guard keeps an in-use entry from
+    being evicted and drops the entry once the last check finishes, bounding the
+    map without ever removing a lock that is held or awaited.
+    """
+    with _check_locks_guard:
+        entry = _check_locks.get(rid)
+        if entry is None:
+            if len(_check_locks) >= _CHECK_LOCKS_MAX:
+                raise RuntimeError("too many concurrent responder checks")
+            entry = _check_locks[rid] = [threading.Lock(), 0]
+        entry[1] += 1
+        lock = entry[0]
+    try:
+        with lock:
+            yield
+    finally:
+        with _check_locks_guard:
+            entry[1] -= 1
+            if entry[1] == 0:
+                # Last waiter/holder for this id has finished: drop the entry so
+                # the map stays bounded. Safe because the count is 0 under the
+                # guard, so no other thread holds or awaits this Lock.
+                _check_locks.pop(rid, None)
+
+
 def check_responder(db, row):
+    """Run one responder's check, serialized per responder id.
+
+    Acquires the responder's per-id lock, then RE-READS the row inside the lock
+    so a check that waited for a concurrent same-id check acts on the latest
+    alert_failures/alert_active/config rather than the stale snapshot it was
+    handed before blocking (lost-update avoidance on the flap-suppression
+    columns). The probe plus the history/sample/alert writes all run inside the
+    lock, so the same responder is never double-run. Different responder ids use
+    distinct locks and still run concurrently.
+    """
+    rid = row["id"]
+    with _responder_check_lock(rid):
+        # Re-read with the caller's connection (the scheduler uses a raw_db()
+        # handle, the route uses the request connection); a fresh SELECT sees
+        # the latest committed alert/config state written by any other thread.
+        fresh = db.execute(
+            "SELECT * FROM responders WHERE id=?", (rid,)
+        ).fetchone()
+        if fresh is not None:
+            row = fresh
+        return _run_responder_check(db, row)
+
+
+def _run_responder_check(db, row):
     rid = row["id"]
     alias = row["cert_alias"]
     debug = get_setting(db, "debug_logging") == "true"

@@ -6,6 +6,8 @@ entries under **Unreleased** into a dated version section.
 
 ## Unreleased
 
+## v1.3.2 - 2026-12-12
+
 - Make the non-secret notification config editable in **Settings → Notifications**
   (#58), instead of being environment-only — consistent with how the Uptime Kuma
   URL and the test thresholds are already UI-editable. The failure threshold and

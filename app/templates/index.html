@@ -129,6 +129,9 @@
     <span class="msg muted" id="authUser" style="display:none"></span>
     <button class="secondary" onclick="openReports()">Reports</button>
     <button class="secondary" onclick="openSettings()">Settings</button>
+    <!-- BEGIN token-ui -->
+    <button class="secondary" id="tokensBtn" style="display:none" onclick="openTokens()">API tokens</button>
+    <!-- END token-ui -->
     <button onclick="openForm()">+ Add responder</button>
     <button class="secondary" id="signOutBtn" style="display:none" onclick="signOut()">Sign out</button>
   </div>
@@ -305,6 +308,62 @@
     </div>
   </div>
 </div>
+
+<!-- BEGIN token-ui -->
+<!-- API tokens modal (admin only). Lists token metadata, creates a token (whose
+     plaintext the API returns exactly once), and revokes tokens. -->
+<div class="overlay" id="tokensOverlay">
+  <div class="modal wide">
+    <h2>API tokens</h2>
+    <div class="muted small" style="margin-bottom:12px">
+      Scoped bearer tokens for non-interactive access (cron/CI). Send them as
+      <code>Authorization: Bearer &lt;token&gt;</code>. A <b>read</b> token may call GET
+      endpoints and reports; a <b>readwrite</b> token has full access. Secrets are
+      stored hashed and are never shown again after creation.
+    </div>
+
+    <div class="uptime-card">
+      <b>Create a token</b>
+      <div class="rep-controls" style="margin-top:8px">
+        <div style="flex:1;min-width:180px">
+          <label style="margin:0 0 4px">Name *</label>
+          <input type="text" id="tok_name" placeholder="e.g. ci-pipeline">
+        </div>
+        <div>
+          <label style="margin:0 0 4px">Scope</label>
+          <select id="tok_scope">
+            <option value="read">read</option>
+            <option value="readwrite">readwrite</option>
+          </select>
+        </div>
+        <div><button id="tokCreateBtn" onclick="createToken()">Create</button></div>
+      </div>
+      <div class="errors" id="tokenErrors"></div>
+    </div>
+
+    <!-- One-time secret reveal. Shown only immediately after a successful create;
+         the value lives in a readonly input (set via .value, never innerHTML). -->
+    <div class="uptime-card" id="tokenSecretBox" style="display:none; border-color: var(--warn)">
+      <b>New token created</b>
+      <div class="small" style="color: var(--warn); margin:6px 0">
+        Store this token now — it will not be shown again.
+      </div>
+      <div style="display:flex; gap:8px; align-items:center">
+        <input type="text" id="tokenSecret" readonly
+               style="font-family: ui-monospace, Menlo, Consolas, monospace; font-size:12px">
+        <button class="secondary tiny" onclick="copyTokenSecret()">Copy</button>
+        <button class="secondary tiny" onclick="dismissTokenSecret()">Dismiss</button>
+      </div>
+    </div>
+
+    <div id="tokensBody" class="small" style="margin-top:14px"></div>
+
+    <div class="modal-actions">
+      <button class="secondary" onclick="closeTokens()">Close</button>
+    </div>
+  </div>
+</div>
+<!-- END token-ui -->
 
 <script>
 // All API calls are RELATIVE to the current page — this is what makes the app
@@ -817,6 +876,145 @@ async function loadVersion() {
     if (s && s.version) document.getElementById('appVersion').textContent = 'v' + s.version;
   } catch (e) { /* non-fatal */ }
 }
+
+// === token-ui start ===
+// Admin-only API token management. Uses the existing endpoints
+// (GET/POST /api/auth/tokens, DELETE /api/auth/tokens/<id>); adds no backend.
+// The Create endpoint returns the plaintext token exactly once — it is shown
+// once here and never re-fetched (the list endpoint returns metadata only).
+let TOKENS = [];  // last-loaded token metadata rows, by reference
+
+// Reveal the admin-only toolbar button only for a signed-in admin. /api/auth/me
+// is 401 for anonymous/open-mode and carries is_admin for a session user; the
+// token endpoints enforce admin server-side regardless, so this is UI gating only.
+async function tokenUiInit() {
+  try {
+    const res = await fetch(API('/auth/me'));
+    if (!res.ok) return;
+    const me = await res.json();
+    if (me && me.is_admin) document.getElementById('tokensBtn').style.display = '';
+  } catch (e) { /* non-fatal: button stays hidden */ }
+}
+
+function openTokens() {
+  document.getElementById('tokenErrors').textContent = '';
+  document.getElementById('tok_name').value = '';
+  document.getElementById('tok_scope').value = 'read';
+  dismissTokenSecret();
+  document.getElementById('tokensOverlay').classList.add('open');
+  loadTokens();
+}
+function closeTokens() { document.getElementById('tokensOverlay').classList.remove('open'); }
+
+// Resolve a token name from loaded state by id (never thread the name through an
+// inline handler attribute — same XSS-safety pattern as aliasFor()).
+function tokenNameFor(id) {
+  const t = TOKENS.find(x => x.id === id);
+  return t ? t.name : '';
+}
+
+async function loadTokens() {
+  const body = document.getElementById('tokensBody');
+  body.innerHTML = '<span class="muted">Loading…</span>';
+  try {
+    const res = await fetch(API('/auth/tokens'));
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      body.innerHTML = esc(err.message || 'Failed to load tokens.');
+      return;
+    }
+    TOKENS = (await res.json()).tokens || [];
+    renderTokens();
+  } catch (e) { body.innerHTML = esc('Failed to load tokens: ' + e.message); }
+}
+
+function renderTokens() {
+  const body = document.getElementById('tokensBody');
+  if (!TOKENS.length) {
+    body.innerHTML = '<div class="muted small">No API tokens yet.</div>';
+    return;
+  }
+  const rows = TOKENS.map(t => {
+    const status = t.is_active
+      ? '<span class="badge Valid">active</span>'
+      : '<span class="badge Unknown">revoked</span>';
+    const action = t.is_active
+      ? `<button class="danger tiny" onclick="revokeToken(${t.id})">Revoke</button>`
+      : '<span class="muted small">—</span>';
+    return `<tr>
+      <td><b>${esc(t.name)}</b></td>
+      <td class="small">${esc(t.scope)}</td>
+      <td>${status}</td>
+      <td class="small">${fmt(t.created_at)}</td>
+      <td class="small">${t.last_used_at ? fmt(t.last_used_at) : 'never'}</td>
+      <td><div class="actions">${action}</div></td>
+    </tr>`;
+  }).join('');
+  body.innerHTML = `<table><thead><tr>
+      <th>Name</th><th>Scope</th><th>Status</th><th>Created</th><th>Last used</th><th></th>
+    </tr></thead><tbody>${rows}</tbody></table>`;
+}
+
+async function createToken() {
+  const errEl = document.getElementById('tokenErrors');
+  errEl.textContent = '';
+  const name = document.getElementById('tok_name').value.trim();
+  const scope = document.getElementById('tok_scope').value;
+  if (!name) { errEl.textContent = 'A token name is required.'; return; }
+  const btn = document.getElementById('tokCreateBtn');
+  btn.disabled = true;
+  try {
+    const res = await mutate(API('/auth/tokens'), 'POST', { name, scope });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) { errEl.textContent = data.message || 'Create failed.'; return; }
+    // Show the plaintext ONCE. Set it as the input's value (not innerHTML).
+    const secret = document.getElementById('tokenSecret');
+    secret.value = data.token || '';
+    document.getElementById('tokenSecretBox').style.display = '';
+    document.getElementById('tok_name').value = '';
+    document.getElementById('tok_scope').value = 'read';
+    flash('Token created.');
+    loadTokens();
+  } catch (e) { errEl.textContent = e.message; }
+  finally { btn.disabled = false; }
+}
+
+function copyTokenSecret() {
+  const el = document.getElementById('tokenSecret');
+  el.focus();
+  el.select();
+  const done = () => flash('Token copied to clipboard.');
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(el.value).then(done, () => {
+      // Insecure context / permission denied: fall back to the manual selection.
+      try { document.execCommand('copy'); done(); }
+      catch (e) { flash('Copy failed — select the token and copy manually.'); }
+    });
+  } else {
+    try { document.execCommand('copy'); done(); }
+    catch (e) { flash('Copy failed — select the token and copy manually.'); }
+  }
+}
+
+function dismissTokenSecret() {
+  const box = document.getElementById('tokenSecretBox');
+  box.style.display = 'none';
+  document.getElementById('tokenSecret').value = '';
+}
+
+async function revokeToken(id) {
+  const name = tokenNameFor(id);
+  if (!confirm('Revoke token "' + name + '"? It will stop working immediately.')) return;
+  const res = await mutate(API('/auth/tokens/' + id), 'DELETE');
+  if (res.ok) { flash('Token revoked.'); loadTokens(); }
+  else {
+    const err = await res.json().catch(() => ({}));
+    flash(err.message || 'Revoke failed.');
+  }
+}
+
+tokenUiInit();
+// === token-ui end ===
 
 async function init() {
   initAuth();

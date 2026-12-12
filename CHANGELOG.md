@@ -6,6 +6,14 @@ entries under **Unreleased** into a dated version section.
 
 ## Unreleased
 
+- Add an admin-only **API tokens** screen to the dashboard UI (#59): list tokens
+  (metadata only — the secret is never shown for existing tokens), create a token
+  (name + `read`/`readwrite` scope; the plaintext is shown exactly once, with a
+  copy button and a "store it now, it won't be shown again" warning), and revoke
+  tokens. The section is gated on an admin session (`GET /api/auth/me`) and uses
+  the existing `/api/auth/tokens` endpoints, which still enforce admin
+  server-side. UI only — no backend or API change.
+
 ## v1.3.1 - 2026-12-11
 
 - Document how to reach the machine-facing APIs (Prometheus `/metrics`, the

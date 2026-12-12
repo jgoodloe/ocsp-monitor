@@ -164,6 +164,27 @@ def test_template_has_no_alias_in_inline_handlers():
     assert "delRow(${r.id})" in html
 
 
+def test_token_ui_is_surgical_and_xss_safe():
+    """The admin token-management UI (#59) is wrapped in the agreed markers, is
+    gated on admin, and never threads the token name/secret through an inline
+    handler attribute (same XSS-safety contract as the responder table)."""
+    html = open(TEMPLATE_PATH, encoding="utf-8").read()
+    # Localised, delimited edits so parallel edits to this file stay mergeable.
+    assert "<!-- BEGIN token-ui -->" in html and "<!-- END token-ui -->" in html
+    assert "// === token-ui start ===" in html and "// === token-ui end ===" in html
+    # The toolbar button is hidden by default; it is revealed only for an admin
+    # session (is_admin from /api/auth/me).
+    assert 'id="tokensBtn" style="display:none"' in html
+    assert "me.is_admin" in html
+    # Revoke passes only the integer id and resolves the name from state.
+    assert "revokeToken(${t.id})" in html
+    assert "tokenNameFor" in html
+    # The one-time plaintext is placed via .value (not innerHTML) and the list
+    # renders names through esc().
+    assert "secret.value = data.token" in html
+    assert "esc(t.name)" in html
+
+
 def test_alias_round_trips_as_json_data(m):
     """A quote-laden alias is stored/returned verbatim as JSON (not HTML),
     so rendering safety stays a client concern and the data path isn't mangled."""

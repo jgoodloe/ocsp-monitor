@@ -520,7 +520,9 @@ Seed them from the environment (`OCSPMON_API_TOKEN` read-write,
 | DELETE | `/api/auth/tokens/{id}` | Revoke a token. |
 
 The management endpoints require an **admin session** (a bearer token cannot
-manage tokens). An invalid or revoked token is rejected with `401`.
+manage tokens). An invalid or revoked token is rejected with `401`. Admins can
+also create, list and revoke tokens from the **API tokens** panel in the
+dashboard header (the plaintext is shown once, at creation).
 
 ## Metrics
 

@@ -6,6 +6,8 @@ entries under **Unreleased** into a dated version section.
 
 ## Unreleased
 
+## v1.4.0 - 2026-12-12
+
 - Harden `validate_outbound_url` against a malformed/out-of-range port (#69).
   `urlsplit(...).port` parses on access and raises `ValueError` for ports like
   `:abc`, `:99999` or `:-1`; the port is now read defensively and rejected with

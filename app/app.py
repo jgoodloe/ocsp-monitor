@@ -122,15 +122,49 @@ TRUSTED_PROXY_HOPS = int(os.environ.get("TRUSTED_PROXY_HOPS", "1"))
 MAX_PEM_BYTES = int(os.environ.get("MAX_PEM_BYTES", "32768"))
 # Max number of responders that may exist (0 = unlimited).
 MAX_RESPONDERS = int(os.environ.get("MAX_RESPONDERS", "100"))
+# Hard cap on request body size (bytes); Flask returns 413 above it. Guards the
+# JSON endpoints (notably /api/import) from an oversized body exhausting memory
+# before per-field/per-row limits apply. 0 = no cap. Default 16 MiB comfortably
+# fits a full export of MAX_RESPONDERS responders with PEMs.
+MAX_CONTENT_LENGTH = int(os.environ.get("OCSPMON_MAX_CONTENT_LENGTH", str(16 * 1024 * 1024)))
 # Token-bucket rate limits per client IP (requests per minute; 0 = unlimited).
 RATE_LIMIT_MUTATE = int(os.environ.get("RATE_LIMIT_MUTATE", "60"))
 RATE_LIMIT_CHECK = int(os.environ.get("RATE_LIMIT_CHECK", "20"))
+# HSTS max-age (seconds) for the Strict-Transport-Security header. 0 = disabled
+# (the default), since TLS normally terminates at a reverse proxy / edge that
+# sets HSTS itself. Set this only when the app terminates TLS directly, and only
+# once every subdomain is HTTPS-ready (the header includes subDomains).
+HSTS_SECONDS = int(os.environ.get("OCSPMON_HSTS_SECONDS", "0"))
 
 logging.basicConfig(
     level=getattr(logging, LOG_LEVEL, logging.INFO),
     format="%(asctime)s [%(levelname)s] %(message)s",
 )
 log = logging.getLogger("ocsp-monitor")
+
+
+class _NoCRLFLogFilter(logging.Filter):
+    """Neutralize log/CRLF injection (CWE-117).
+
+    Some records interpolate operator-controlled strings (a responder alias or
+    OCSP URI) with ``%s``; a value containing a newline/carriage return could
+    forge extra log lines. This flattens CR/LF in the *rendered message* to
+    their escaped forms. It runs before the formatter appends any traceback, so
+    multi-line exception tracebacks (from ``log.exception``) are unaffected.
+    """
+
+    def filter(self, record):
+        try:
+            msg = record.getMessage()
+        except Exception:
+            return True
+        if "\r" in msg or "\n" in msg:
+            record.msg = msg.replace("\r", "\\r").replace("\n", "\\n")
+            record.args = ()
+        return True
+
+
+log.addFilter(_NoCRLFLogFilter())
 
 os.makedirs(DATA_DIR, exist_ok=True)
 
@@ -2100,6 +2134,9 @@ app = Flask(
     template_folder=os.path.join(_APP_DIR, "templates"),
     static_folder=os.path.join(_APP_DIR, "static"),
 )
+# Reject oversized request bodies up front (413) before any handler reads them.
+if MAX_CONTENT_LENGTH > 0:
+    app.config["MAX_CONTENT_LENGTH"] = MAX_CONTENT_LENGTH
 # Trust X-Forwarded-* only for the configured number of proxy hops. Setting
 # TRUSTED_PROXY_HOPS=0 disables ProxyFix, which is the correct choice when the
 # app is exposed directly (otherwise clients can spoof X-Forwarded-* to forge
@@ -2196,6 +2233,12 @@ def _security_headers(resp):
         "script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
         "base-uri 'none'; form-action 'self'",
     )
+    # Opt-in HSTS (off by default; typically set by the TLS-terminating edge).
+    if HSTS_SECONDS > 0:
+        resp.headers.setdefault(
+            "Strict-Transport-Security",
+            f"max-age={HSTS_SECONDS}; includeSubDomains",
+        )
     return resp
 
 

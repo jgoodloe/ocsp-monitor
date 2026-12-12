@@ -6,6 +6,22 @@ entries under **Unreleased** into a dated version section.
 
 ## Unreleased
 
+- Security hardening batch (defense-in-depth; derived from an audit against the
+  Arcanum-Sec `sec-context` AI-code anti-pattern catalog):
+  - **Request-body cap** (CWE-770): a global `MAX_CONTENT_LENGTH` (configurable
+    via `OCSPMON_MAX_CONTENT_LENGTH`, default 16 MiB; 0 disables) rejects an
+    oversized body with `413` before any handler reads it, complementing the
+    existing per-PEM and responder-count limits.
+  - **Bounded login-throttle map** (CWE-770): the per-`(ip, username)` failed-
+    login map is now pruned of expired entries past a cap, so a flood of distinct
+    keys can't grow it without limit (mirrors the request rate-limiter's bound).
+  - **Log/CRLF-injection guard** (CWE-117): a logging filter flattens CR/LF in
+    rendered log messages, so an operator-controlled value (a responder alias or
+    OCSP URI) can't forge extra log lines. Exception tracebacks are unaffected.
+  - **Opt-in HSTS** (CWE-319): `OCSPMON_HSTS_SECONDS` (default 0 = off) emits
+    `Strict-Transport-Security` when the app terminates TLS directly; off by
+    default because TLS normally terminates at the reverse-proxy / edge.
+
 ## v1.5.0 - 2026-12-12
 
 - Surface **uptime / SLA** (#71). The `/metrics` exposition gains a new

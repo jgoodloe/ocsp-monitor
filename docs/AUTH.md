@@ -350,6 +350,26 @@ reaches it anyway is still refused server-side.
 | `OCSPMON_API_TOKEN` | *(none)* | Seed a **read-write** bootstrap API token. Stored hashed; empty disables it. |
 | `OCSPMON_API_TOKEN_READONLY` | *(none)* | Seed a **read-only** bootstrap API token (GET + reports). Stored hashed; empty disables it. |
 
+## Audit trail
+
+Security-relevant actions are recorded in the `audit_events` table and exposed,
+newest-first, through the admin-only `GET /api/audit` feed (and, for a single
+responder, `GET /api/responders/{id}/audit`). Recorded events:
+
+| Event | Context (`detail`) | Notes |
+| --- | --- | --- |
+| `login_success` / `login_failure` | `local:<username>` or `oidc:<sub>` | Both local login and OIDC. The subject is the local username or the stable OIDC `sub` claim (never email). A failed login records the **attempted username** if known — **never** the password. |
+| `logout` | `<provider>:<subject>` | The signed-out user. |
+| `token_created` / `token_revoked` | `#<id> <name>` | API token lifecycle, logged by **id and name only** — never the plaintext token or its hash. |
+| `settings_changed` | changed key names | The **key names** only; the **value** of a setting is never recorded (webhook URL and SMTP credentials may be secret-bearing). |
+| `created` / `enabled` / `disabled` / `updated` | — | Responder lifecycle (carry the responder id). |
+| `deleted` | `#<id> <alias>` | Recorded with a NULL responder id so it survives the responder's `ON DELETE CASCADE`. |
+
+Design rule: a secret, password, token plaintext or token hash is **never**
+written to the trail. Events with no responder context (auth, token and settings
+events, and `deleted`) use a NULL `responder_id`; the global feed left-joins the
+responder alias, so those rows surface with a null alias.
+
 ## Endpoints
 
 | Method | Path | Auth | Purpose |
@@ -364,6 +384,7 @@ reaches it anyway is still refused server-side.
 | `GET` | `/api/auth/tokens` | admin session | List API tokens (metadata only). |
 | `POST` | `/api/auth/tokens` | admin session | Create a token (`{name, scope}`); returns the plaintext once. |
 | `DELETE` | `/api/auth/tokens/{id}` | admin session | Revoke a token. |
+| `GET` | `/api/audit` | admin session | Global audit feed (see **Audit trail**). |
 
 Any other API route also accepts a valid `Authorization: Bearer <token>` in
 place of a session (subject to the token's scope).

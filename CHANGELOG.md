@@ -6,6 +6,65 @@ entries under **Unreleased** into a dated version section.
 
 ## Unreleased
 
+- Harden `validate_outbound_url` against a malformed/out-of-range port (#69).
+  `urlsplit(...).port` parses on access and raises `ValueError` for ports like
+  `:abc`, `:99999` or `:-1`; the port is now read defensively and rejected with
+  `UnsafeURLError("invalid port")`, so such URLs return a clean policy error
+  instead of 500ing the request handler. Valid and absent ports are unchanged.
+- Serialize a responder's checks with a per-id lock so a manual on-demand
+  `/check` can no longer race the scheduler (or another manual check) for the
+  same responder (#70). Previously a concurrent same-id check could double-run
+  the network probe, append duplicate history/sample rows, and race the
+  `alert_failures`/`alert_active` flap-suppression bookkeeping. `check_responder`
+  now acquires the responder's lock and re-reads the row inside it, so a check
+  that waited acts on the latest alert/config state instead of a stale snapshot
+  (lost-update avoidance). Different responder ids use distinct locks and still
+  run concurrently; the lock registry is pruned back to empty as checks finish,
+  so it cannot grow unbounded.
+- Make alerting **maintenance-window-aware** (#67). Previously maintenance
+  windows were honoured only in the uptime report math; the notification path
+  (`check_responder` → `compute_alert_transition`) ignored them, so a responder
+  failing inside an active window still fired "down" alerts. Now, when a check's
+  timestamp falls inside an active maintenance window for that responder (or a
+  global window, `responder_id IS NULL`), the outbound notification is suppressed
+  on every channel (email / webhook / Uptime Kuma) AND the flap-suppression state
+  machine is held — `alert_failures`/`alert_active` are not advanced by in-window
+  checks, so a window ending can't unleash a backlog of delayed alerts. Window
+  membership reuses the same storage and semantics as the uptime path (new
+  `_in_maintenance` helper). The check itself still runs and history/samples are
+  still recorded. With no windows defined, alerting behaviour is unchanged
+  (fail-safe).
+- Complete the audit trail (#68): the `audit_events` table (and the admin-only
+  `GET /api/audit` feed) now records the security-relevant actions that shipped
+  unrecorded in #60. Added events: **auth** — `login_success`, `login_failure`
+  and `logout` for both local username/password and OIDC (subject identified the
+  way the app already does — the OIDC stable `sub` claim or the local username;
+  a failed login records the attempted username but **never** the password);
+  **API tokens** — `token_created` and `token_revoked` (logged by token **id and
+  name only**, never the plaintext token or its hash); **settings** —
+  `settings_changed` (recording the changed **key names only**, never the value
+  of any secret-bearing setting such as the webhook URL or SMTP credentials); and
+  **responders** — `updated` (edit) and `deleted`, complementing the existing
+  create/enable/disable events. Events with no responder context use a NULL
+  `responder_id` and already surface in `GET /api/audit` via its left join (no UI
+  change required). A new, optional non-secret `detail` column carries the
+  subject / key names / token id+name and is designed so a secret can never land
+  in the trail. A lightweight migration relaxes the legacy `responder_id NOT NULL`
+  constraint and adds the `detail` column for existing databases.
+- Add an **opt-in SHA-256 OCSP CertID** per responder (#31). Requests are still
+  built with a SHA-1 CertID by default — the RFC 6960 baseline identifier, which
+  is *not* a security/integrity primitive — so existing responders receive the
+  same request byte-for-byte. A responder may now be set to issue a SHA-256
+  CertID instead via a new nullable `cert_id_hash` column (`sha1`/`sha256`;
+  `NULL` inherits), following the `cert_expiry_warn_days` additive-migration and
+  per-responder-override pattern. A global default (`default_cert_id_hash`,
+  seeded from the new `OCSPMON_CERT_ID_HASH` env var, DB-over-env) sets the value
+  for responders left to inherit. The `cert_id_match` verification compares the
+  response's CertID serial number, which is identical under either hash, so it
+  validates correctly in both cases. Surfaced in the add/edit responder form and
+  Settings (strict-CSP `<select>`, no external assets), with a **SHA-256 CertID**
+  pill on the dashboard for responders that opt in.
+
 ## v1.3.2 - 2026-12-12
 
 - Make the non-secret notification config editable in **Settings → Notifications**

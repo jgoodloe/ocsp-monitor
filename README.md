@@ -104,6 +104,7 @@ several certs from the same CA).
 | `RATE_LIMIT_MUTATE` | `60` | Per-IP create/update/delete/settings requests per minute (0 = off). |
 | `RATE_LIMIT_CHECK` | `20` | Per-IP on-demand check requests per minute (0 = off). |
 | `OCSPMON_CERT_EXPIRY_WARN_DAYS` | `0` | Seeds the global default lead time (days) for the **Subject-cert expiry** test. `0` keeps that test lenient (always passes) until a lead time is set in Settings or per responder. |
+| `OCSPMON_CERT_ID_HASH` | `sha1` | **Seeds** the global default OCSP **CertID** hash (`sha1` \| `sha256`) used when building requests. SHA-1 is the RFC 6960 baseline identifier (not a security primitive), so the default is unchanged for existing responders; set a per-responder override or `sha256` only for responders that support it. Unknown values fall back to `sha1`. Editable in Settings; DB-over-env. |
 | `OCSPMON_ALERT_FAILURE_THRESHOLD` | `3` | **Seeds** the consecutive failing checks before a "down" notification fires (flap suppression). Minimum `1`. Editable in Settings; DB-over-env. |
 | `OCSPMON_WEBHOOK_URL` | *(empty)* | **Seeds** the generic webhook endpoint; a JSON transition payload is POSTed here. Egress-checked and masked in logs **and in API responses** (may carry a token; handled like the Uptime Kuma push URL — revealed only via a CSRF-guarded admin endpoint). Editable in Settings; empty = off. |
 | `OCSPMON_SMTP_HOST` | *(empty)* | **Seeds** the SMTP server for email notifications. Email sink is off unless host, `_FROM` and `_TO` are all set. Editable in Settings. |
@@ -378,7 +379,11 @@ from/to) and, optionally, specific monitors (none selected = all). Three views:
 - **All downtimes** — a single chronological list of every downtime across the
   selected monitors for the period (with the same comment + exclude controls).
 - **Maintenance windows** — define windows (per monitor or for all monitors)
-  whose time is **excluded** from uptime calculations.
+  whose time is **excluded** from uptime calculations. A window also
+  **suppresses alerting**: while a check falls inside an active window, no
+  notification is sent on any channel (email / webhook / Uptime Kuma) and the
+  flap-suppression state is held, so a window ending never triggers a backlog of
+  delayed alerts. The check still runs and its result is recorded as normal.
 
 Uptime is **time-weighted**: each status holds from its change until the next,
 and the percentage is up-time ÷ (up + down) over the window. Three options are
@@ -508,8 +513,13 @@ default set", and an array of test keys (e.g. `["cert_status","signature"]`)
 pins that responder's own selection. A `response_time_ms` field (or `null` to
 inherit the global default) sets the limit for the response-time test. A
 `cert_expiry_warn_days` field (or `null` to inherit the global default) sets the
-lead time in days for the subject-cert expiry test. The most recent per-test
-outcomes are returned in `last_checks`. The `uptime_kuma_url`
+lead time in days for the subject-cert expiry test. A `cert_id_hash` field
+(`"sha1"`, `"sha256"`, or `null`/absent to inherit the global default) chooses
+the hash used to build the OCSP **CertID**; SHA-1 is the RFC 6960 default (an
+identifier, not a security primitive), and SHA-256 is an opt-in for responders
+that support it. The response's CertID is matched by serial number, so
+`cert_id_match` validates correctly under either choice. The most recent
+per-test outcomes are returned in `last_checks`. The `uptime_kuma_url`
 field is **masked** in every GET response (both the list and the
 single-responder detail); a boolean `uptime_kuma_url_set` indicates whether one
 is configured. The real value is returned only by `POST

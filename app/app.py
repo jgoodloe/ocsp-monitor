@@ -28,7 +28,7 @@ import sqlite3
 import threading
 import time
 import logging
-from contextlib import closing
+from contextlib import closing, contextmanager
 from email.message import EmailMessage
 import re
 from datetime import datetime, timezone, timedelta
@@ -189,6 +189,27 @@ try:
 except (TypeError, ValueError):
     DEFAULT_CERT_EXPIRY_WARN_DAYS = 0
 
+# Hash algorithm used to build the OCSP CertID (issuerNameHash / issuerKeyHash).
+# RFC 6960 mandates SHA-1 here as the baseline identifier, and it is NOT a
+# security/integrity primitive (it only names which certificate the request is
+# about). SHA-1 therefore stays the DEFAULT so every existing responder keeps
+# receiving the same byte-for-byte request; a responder may opt in to SHA-256.
+# Seeds the global default; thereafter the DB value is authoritative (DB-over-env).
+CERT_ID_HASHES = ("sha1", "sha256")
+
+
+def _normalize_cert_id_hash(value, default="sha1"):
+    """Coerce an arbitrary value to a supported CertID hash name (sha1/sha256).
+
+    Fails closed to `default` (sha1 unless overridden) for anything unknown so a
+    bad env var or stored value can never pick an unsupported algorithm."""
+    name = str(value or "").strip().lower()
+    return name if name in CERT_ID_HASHES else default
+
+
+DEFAULT_CERT_ID_HASH = _normalize_cert_id_hash(
+    os.environ.get("OCSPMON_CERT_ID_HASH", "sha1"))
+
 # Notification config defaults, seeded at import from the OCSPMON_* environment.
 # Like OCSPMON_CERT_EXPIRY_WARN_DAYS, each of these SEEDS a stored default in the
 # `settings` table on first init; thereafter the DB value is authoritative and
@@ -249,6 +270,9 @@ CREATE TABLE IF NOT EXISTS responders (
     tests           TEXT,
     response_time_ms INTEGER,
     cert_expiry_warn_days INTEGER,
+    -- Per-responder OCSP CertID hash ('sha1'/'sha256'); NULL inherits the
+    -- global default (default_cert_id_hash), which seeds to sha1 per RFC 6960.
+    cert_id_hash    TEXT,
     last_checks     TEXT,
     last_run        TEXT,
     next_run        TEXT,
@@ -295,13 +319,18 @@ CREATE TABLE IF NOT EXISTS samples (
 CREATE INDEX IF NOT EXISTS idx_samples_responder
     ON samples(responder_id, ts);
 
--- Audit log of enable/disable (and create) events, used both for the audit
--- trail and to exclude "disabled" periods from uptime reports.
+-- Audit log of security-relevant events, used both for the audit trail and to
+-- exclude "disabled" periods from uptime reports. Responder lifecycle events
+-- (created/enabled/disabled/updated) carry a responder_id; events with no
+-- responder context (auth, API-token and settings events, and 'deleted', whose
+-- responder row is gone) use NULL responder_id. `detail` holds non-secret
+-- context only (subject, key names, token id/name) and NEVER a secret.
 CREATE TABLE IF NOT EXISTS audit_events (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
-    responder_id INTEGER NOT NULL,
-    event        TEXT NOT NULL,          -- 'enabled' | 'disabled' | 'created'
+    responder_id INTEGER,                -- NULL for non-responder events
+    event        TEXT NOT NULL,          -- e.g. 'created'|'enabled'|'login_success'
     timestamp    TEXT NOT NULL,
+    detail       TEXT,                   -- non-secret context only; never a secret
     FOREIGN KEY (responder_id) REFERENCES responders(id) ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS idx_audit_responder
@@ -341,6 +370,10 @@ DEFAULT_SETTINGS = {
     # responder that doesn't set its own. Seeded from OCSPMON_CERT_EXPIRY_WARN_DAYS
     # (0 = disabled).
     "default_cert_expiry_warn_days": str(DEFAULT_CERT_EXPIRY_WARN_DAYS),
+    # Global default OCSP CertID hash ('sha1'/'sha256') for any responder that
+    # doesn't set its own. Seeded from OCSPMON_CERT_ID_HASH; SHA-1 by default
+    # (RFC 6960 baseline) so existing responders are unaffected.
+    "default_cert_id_hash": DEFAULT_CERT_ID_HASH,
     # --- Notification config (issue 58): non-secret targets + threshold, each
     # seeded from its OCSPMON_* env var and thereafter editable in the Settings
     # UI. Secrets (SMTP password/username) are deliberately NOT keys here. ---
@@ -397,10 +430,46 @@ def init_db():
         for col, col_type in (("tests", "TEXT"), ("last_checks", "TEXT"),
                               ("response_time_ms", "INTEGER"),
                               ("cert_expiry_warn_days", "INTEGER"),
+                              ("cert_id_hash", "TEXT"),
                               ("alert_failures", "INTEGER NOT NULL DEFAULT 0"),
                               ("alert_active", "INTEGER NOT NULL DEFAULT 0")):
             if col not in existing_cols:
                 db.execute(f"ALTER TABLE responders ADD COLUMN {col} {col_type}")
+        # audit_events migrations: add the optional `detail` column and relax a
+        # legacy NOT NULL on `responder_id` so auth/settings/token events (which
+        # have no responder context) can be stored with NULL responder_id.
+        audit_cols = {
+            r["name"]: r for r in db.execute("PRAGMA table_info(audit_events)").fetchall()
+        }
+        if audit_cols and "detail" not in audit_cols:
+            db.execute("ALTER TABLE audit_events ADD COLUMN detail TEXT")
+            audit_cols = {
+                r["name"]: r
+                for r in db.execute("PRAGMA table_info(audit_events)").fetchall()
+            }
+        if audit_cols and audit_cols["responder_id"]["notnull"]:
+            # SQLite can't drop a NOT NULL in place, so rebuild the table,
+            # carrying every column (responder_id values were already valid FKs).
+            db.executescript(
+                """
+                DROP INDEX IF EXISTS idx_audit_responder;
+                ALTER TABLE audit_events RENAME TO _audit_events_migrate;
+                CREATE TABLE audit_events (
+                    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+                    responder_id INTEGER,
+                    event        TEXT NOT NULL,
+                    timestamp    TEXT NOT NULL,
+                    detail       TEXT,
+                    FOREIGN KEY (responder_id) REFERENCES responders(id) ON DELETE CASCADE
+                );
+                INSERT INTO audit_events (id, responder_id, event, timestamp, detail)
+                    SELECT id, responder_id, event, timestamp, detail
+                    FROM _audit_events_migrate;
+                DROP TABLE _audit_events_migrate;
+                CREATE INDEX IF NOT EXISTS idx_audit_responder
+                    ON audit_events(responder_id, timestamp);
+                """
+            )
         hist_cols = {
             r["name"] for r in db.execute("PRAGMA table_info(history)").fetchall()
         }
@@ -425,11 +494,19 @@ def get_setting(db, key, default="false"):
     return row["value"] if row else default
 
 
-def add_audit(db, responder_id, event, ts=None):
-    """Record an enable/disable/create event for a responder."""
+def add_audit(db, responder_id, event, ts=None, detail=None):
+    """Record a security-relevant audit event.
+
+    `responder_id` is the responder for lifecycle events (created/enabled/
+    disabled/updated) or NULL for events with no responder context (auth,
+    API-token, settings, and 'deleted'). `detail` is optional non-secret
+    context (a subject, key names, a token id/name) and MUST NEVER contain a
+    secret, password, token plaintext or token hash. Does not commit.
+    """
     db.execute(
-        "INSERT INTO audit_events (responder_id, event, timestamp) VALUES (?, ?, ?)",
-        (responder_id, event, ts or now_iso()),
+        "INSERT INTO audit_events (responder_id, event, timestamp, detail) "
+        "VALUES (?, ?, ?, ?)",
+        (responder_id, event, ts or now_iso(), detail),
     )
 
 
@@ -502,9 +579,17 @@ def validate_outbound_url(url):
     if not hostname:
         raise UnsafeURLError("missing host")
 
+    # urlsplit parses the port lazily on access and raises ValueError for a
+    # malformed / out-of-range port (e.g. :abc, :99999, :-1); surface it as a
+    # clean policy rejection rather than letting it 500 the request handler.
+    try:
+        port = parts.port or 0
+    except ValueError:
+        raise UnsafeURLError("invalid port")
+
     # Resolve every address the host maps to and check each one.
     try:
-        infos = socket.getaddrinfo(hostname, parts.port or 0, proto=socket.IPPROTO_TCP)
+        infos = socket.getaddrinfo(hostname, port, proto=socket.IPPROTO_TCP)
     except socket.gaierror as e:
         raise UnsafeURLError(f"hostname does not resolve: {e}")
 
@@ -754,6 +839,10 @@ def _evaluate_tests(enabled, ocsp_resp, this_update, next_update, issuer, cert,
             add("cert_status", False, "OCSP responder returned status: unknown.")
 
     if "cert_id_match" in enabled:
+        # The CertID serial number is the same value whether the request used a
+        # SHA-1 or SHA-256 CertID (only issuerNameHash/issuerKeyHash are hashed),
+        # so this comparison binds the response to the requested certificate
+        # correctly regardless of the chosen cert_id_hash.
         resp_serial = getattr(ocsp_resp, "serial_number", None)
         if resp_serial is None:
             add("cert_id_match", False, "Response has no CertID serial number.")
@@ -895,7 +984,8 @@ def _compose_message(checks, enabled):
 
 
 def run_ocsp_check(cert_pem, issuer_pem, ocsp_uri, enabled_tests=None,
-                   timeout=OCSP_TIMEOUT, threshold_ms=0, cert_expiry_warn_days=0):
+                   timeout=OCSP_TIMEOUT, threshold_ms=0, cert_expiry_warn_days=0,
+                   cert_id_hash="sha1"):
     """Build a real OCSP request, POST it, parse the response, and evaluate the
     selected verification tests.
 
@@ -964,8 +1054,14 @@ def run_ocsp_check(cert_pem, issuer_pem, ocsp_uri, enabled_tests=None,
     # 3. Build the request (attaching a nonce only when that test is selected).
     sent_nonce = None
     try:
-        # OCSP CertID hash algorithm is mandated by RFC 6960; not a security/integrity primitive.
-        builder = OCSPRequestBuilder().add_certificate(cert, issuer, hashes.SHA1())  # nosemgrep # nosec B303
+        # OCSP CertID hash algorithm is mandated by RFC 6960; it is a lookup
+        # identifier for the certificate, not a security/integrity primitive.
+        # SHA-1 is the default so existing responders receive the same request
+        # byte-for-byte; a responder may opt in to a SHA-256 CertID instead.
+        if _normalize_cert_id_hash(cert_id_hash) == "sha256":
+            builder = OCSPRequestBuilder().add_certificate(cert, issuer, hashes.SHA256())
+        else:
+            builder = OCSPRequestBuilder().add_certificate(cert, issuer, hashes.SHA1())  # nosemgrep # nosec B303
         if "nonce" in enabled_set:
             sent_nonce = os.urandom(16)
             builder = builder.add_extension(x509.OCSPNonce(sent_nonce), critical=False)
@@ -1500,7 +1596,93 @@ def resolve_cert_expiry_warn_days(db, row):
         return DEFAULT_CERT_EXPIRY_WARN_DAYS
 
 
+# --------------------------------------------------------------------------- #
+# Per-responder check serialization
+# --------------------------------------------------------------------------- #
+# A manual on-demand /check can race the scheduler (or another manual check)
+# for the SAME responder, double-running the network probe, appending duplicate
+# history/sample rows, and racing the alert_failures/alert_active
+# flap-suppression bookkeeping. One Lock per responder id serializes a single
+# responder's checks while letting different responders run concurrently (so we
+# deliberately avoid a single global check lock).
+_check_locks_guard = threading.Lock()
+# responder_id -> [Lock, waiter_count]. An entry is dropped once no check holds
+# or waits on it (waiter_count == 0), so the map is bounded by the number of
+# in-flight/queued checks and can never grow without limit (CWE-770). The
+# waiter count is maintained under the guard, so an entry that is in use is
+# never evicted and two checks for one id always share the same Lock.
+_check_locks = {}
+# Safety-belt hard cap: if the live map ever reached this many distinct ids
+# (would require that many concurrent checks), refuse to grow it silently.
+_CHECK_LOCKS_MAX = 100_000
+
+
+@contextmanager
+def _responder_check_lock(rid):
+    """Hold the per-responder check lock for `rid` for the duration of the block.
+
+    Fetches (creating on first use) the single Lock object shared by all checks
+    of this responder id, under a global guard so concurrent callers agree on
+    one Lock. A waiter count tracked under the guard keeps an in-use entry from
+    being evicted and drops the entry once the last check finishes, bounding the
+    map without ever removing a lock that is held or awaited.
+    """
+    with _check_locks_guard:
+        entry = _check_locks.get(rid)
+        if entry is None:
+            if len(_check_locks) >= _CHECK_LOCKS_MAX:
+                raise RuntimeError("too many concurrent responder checks")
+            entry = _check_locks[rid] = [threading.Lock(), 0]
+        entry[1] += 1
+        lock = entry[0]
+    try:
+        with lock:
+            yield
+    finally:
+        with _check_locks_guard:
+            entry[1] -= 1
+            if entry[1] == 0:
+                # Last waiter/holder for this id has finished: drop the entry so
+                # the map stays bounded. Safe because the count is 0 under the
+                # guard, so no other thread holds or awaits this Lock.
+                _check_locks.pop(rid, None)
+
+
+def resolve_cert_id_hash(db, row):
+    """The OCSP CertID hash ('sha1'/'sha256') for this responder: its own if set,
+    otherwise the global default (which seeds to sha1 per RFC 6960)."""
+    own = row["cert_id_hash"] if "cert_id_hash" in row.keys() else None
+    if own:
+        return _normalize_cert_id_hash(own)
+    return _normalize_cert_id_hash(
+        get_setting(db, "default_cert_id_hash", DEFAULT_CERT_ID_HASH))
+
+
 def check_responder(db, row):
+    """Run one responder's check, serialized per responder id.
+
+    Acquires the responder's per-id lock, then RE-READS the row inside the lock
+    so a check that waited for a concurrent same-id check acts on the latest
+    alert_failures/alert_active/config rather than the stale snapshot it was
+    handed before blocking (lost-update avoidance on the flap-suppression
+    columns). The probe plus the history/sample/alert writes all run inside the
+    lock, so the same responder is never double-run. Different responder ids use
+    distinct locks and still run concurrently.
+    """
+    rid = row["id"]
+    with _responder_check_lock(rid):
+        # Re-read with the caller's connection (the scheduler uses a raw_db()
+        # handle, the route uses the request connection); a fresh SELECT sees
+        # the latest committed alert/config state written by any other thread.
+        fresh = db.execute(
+            "SELECT * FROM responders WHERE id=?", (rid,)
+        ).fetchone()
+        if fresh is not None:
+            row = fresh
+        return _run_responder_check(db, row)
+
+
+def _run_responder_check(db, row):
     rid = row["id"]
     alias = row["cert_alias"]
     debug = get_setting(db, "debug_logging") == "true"
@@ -1510,15 +1692,17 @@ def check_responder(db, row):
     enabled_tests = resolve_tests(db, row)
     threshold_ms = resolve_threshold_ms(db, row)
     cert_expiry_warn_days = resolve_cert_expiry_warn_days(db, row)
+    cert_id_hash = resolve_cert_id_hash(db, row)
     if debug:
         log.info("[Worker] checking '%s' (id=%s) uri=%s tests=%s threshold=%sms "
-                 "expiry_lead=%sd",
+                 "expiry_lead=%sd certid=%s",
                  alias, rid, row["ocsp_uri"], ",".join(enabled_tests) or "none",
-                 threshold_ms, cert_expiry_warn_days)
+                 threshold_ms, cert_expiry_warn_days, cert_id_hash)
 
     result = run_ocsp_check(
         row["cert_pem"], row["issuer_pem"], row["ocsp_uri"], enabled_tests,
         threshold_ms=threshold_ms, cert_expiry_warn_days=cert_expiry_warn_days,
+        cert_id_hash=cert_id_hash,
     )
 
     now = datetime.now(timezone.utc)
@@ -1532,9 +1716,22 @@ def check_responder(db, row):
     prev_failures = (row["alert_failures"] or 0) if "alert_failures" in keys else 0
     prev_alert_active = bool(row["alert_active"]) if "alert_active" in keys else False
     is_failing = result.status != "Valid"
-    new_failures, new_alert_active, alert_event = compute_alert_transition(
-        prev_failures, prev_alert_active, is_failing,
-        resolve_alert_failure_threshold(db))
+    if _in_maintenance(db, rid, now):
+        # Issue #67: this check falls inside an active maintenance window for the
+        # responder (or a global window). Suppress any outbound notification AND
+        # hold the flap-suppression state machine: in-window checks do not advance
+        # alert_failures/alert_active, so the window ending cannot trigger a
+        # delayed alert storm. The check itself still ran and history/samples are
+        # recorded below exactly as normal.
+        new_failures, new_alert_active, alert_event = (
+            prev_failures, prev_alert_active, None)
+        if debug:
+            log.info("[Worker] '%s' (id=%s) in maintenance window; "
+                     "alert state held, notifications suppressed", alias, rid)
+    else:
+        new_failures, new_alert_active, alert_event = compute_alert_transition(
+            prev_failures, prev_alert_active, is_failing,
+            resolve_alert_failure_threshold(db))
 
     db.execute(
         """UPDATE responders
@@ -1751,6 +1948,31 @@ def _maintenance_intervals(db, rid, win_start, win_end):
         if s and e:
             spans.append((s, e))
     return _clip_intervals(spans, win_start, win_end)
+
+
+def _in_maintenance(db, rid, ts):
+    """True when ``ts`` falls inside an active maintenance window for responder
+    ``rid`` (or a global window, ``responder_id IS NULL``).
+
+    Reuses the same storage and membership semantics as the uptime path (see
+    ``_maintenance_intervals``): a window ``[start_ts, end_ts]`` covers ``ts``
+    when ``start_ts <= ts <= end_ts``. ``ts`` is a timezone-aware UTC datetime.
+    Windows with unparseable bounds are ignored, so a malformed row can never
+    suppress an alert, and with no windows defined this is always False — making
+    the alerting path identical to before (fail-safe / fail-closed).
+    """
+    if ts is None:
+        return False
+    rows = db.execute(
+        "SELECT start_ts, end_ts FROM maintenance_windows "
+        "WHERE responder_id=? OR responder_id IS NULL",
+        (rid,),
+    ).fetchall()
+    for r in rows:
+        s, e = _parse_ts(r["start_ts"]), _parse_ts(r["end_ts"])
+        if s and e and s <= ts <= e:
+            return True
+    return False
 
 
 def _status_segments(db, rid, win_start, win_end):
@@ -2052,6 +2274,9 @@ def responder_to_dict(row, include_pem=True):
         # None means "inherit the global default cert-expiry lead time".
         "cert_expiry_warn_days": (row["cert_expiry_warn_days"]
                                   if "cert_expiry_warn_days" in row.keys() else None),
+        # None/empty means "inherit the global default CertID hash".
+        "cert_id_hash": ((row["cert_id_hash"] or None)
+                         if "cert_id_hash" in row.keys() else None),
         "last_checks": _load_checks(row["last_checks"] if "last_checks" in row.keys() else None),
         "last_run": row["last_run"],
         "next_run": row["next_run"],
@@ -2263,8 +2488,21 @@ def _int_or_none(value):
         return None
 
 
+def _cert_id_hash_or_none(value):
+    """Parse an optional per-responder CertID hash: blank/None/unknown -> None
+    (inherit the global default); otherwise the normalized 'sha1'/'sha256'."""
+    if value is None or str(value).strip() == "":
+        return None
+    name = str(value).strip().lower()
+    return name if name in CERT_ID_HASHES else None
+
+
 def _validate_payload(data, partial=False):
     errors = []
+    if "cert_id_hash" in data:
+        v = data["cert_id_hash"]
+        if v is not None and str(v).strip() != "" and _cert_id_hash_or_none(v) is None:
+            errors.append("cert_id_hash must be one of: sha1, sha256.")
     if not partial or "cert_alias" in data:
         if not (data.get("cert_alias") or "").strip():
             errors.append("cert_alias is required.")
@@ -2295,9 +2533,9 @@ def create_responder():
         """INSERT INTO responders
            (cert_alias, cert_pem, issuer_pem, ocsp_uri, frequency_min,
             enabled, uptime_kuma_url, tests, response_time_ms,
-            cert_expiry_warn_days, next_run, status,
+            cert_expiry_warn_days, cert_id_hash, next_run, status,
             last_message, created_at, updated_at)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (
             data["cert_alias"].strip(),
             data["cert_pem"].strip(),
@@ -2309,6 +2547,7 @@ def create_responder():
             _tests_to_db(data.get("tests")),
             _int_or_none(data.get("response_time_ms")),
             _int_or_none(data.get("cert_expiry_warn_days")),
+            _cert_id_hash_or_none(data.get("cert_id_hash")),
             now,  # schedule an immediate first run
             "Unknown",
             "Configuration created.",
@@ -2356,6 +2595,9 @@ def update_responder(rid):
         "cert_expiry_warn_days": (
             _int_or_none(data["cert_expiry_warn_days"])
             if "cert_expiry_warn_days" in data else row["cert_expiry_warn_days"]),
+        "cert_id_hash": (
+            _cert_id_hash_or_none(data["cert_id_hash"])
+            if "cert_id_hash" in data else row["cert_id_hash"]),
     }
     # Re-check immediately if cert material changed.
     next_run = row["next_run"]
@@ -2365,18 +2607,22 @@ def update_responder(rid):
     db.execute(
         """UPDATE responders SET cert_alias=?, cert_pem=?, issuer_pem=?, ocsp_uri=?,
                frequency_min=?, enabled=?, uptime_kuma_url=?, tests=?,
-               response_time_ms=?, cert_expiry_warn_days=?, next_run=?, updated_at=?
+               response_time_ms=?, cert_expiry_warn_days=?, cert_id_hash=?,
+               next_run=?, updated_at=?
            WHERE id=?""",
         (
             fields["cert_alias"], fields["cert_pem"], fields["issuer_pem"],
             fields["ocsp_uri"], fields["frequency_min"], fields["enabled"],
             fields["uptime_kuma_url"], fields["tests"], fields["response_time_ms"],
-            fields["cert_expiry_warn_days"], next_run, now_iso(), rid,
+            fields["cert_expiry_warn_days"], fields["cert_id_hash"],
+            next_run, now_iso(), rid,
         ),
     )
-    # Audit an enable/disable that happened via the edit form.
+    # Audit an enable/disable that happened via the edit form, plus the edit
+    # itself (field names are not recorded — cert material may be sensitive).
     if fields["enabled"] != int(bool(row["enabled"])):
         add_audit(db, rid, "enabled" if fields["enabled"] else "disabled")
+    add_audit(db, rid, "updated")
     db.commit()
     row = db.execute("SELECT * FROM responders WHERE id=?", (rid,)).fetchone()
     return jsonify(responder_to_dict(row))
@@ -2441,8 +2687,11 @@ def _require_admin():
 
 @app.route("/api/audit", methods=["GET"])
 def global_audit():
-    """Admin-only global audit feed: responder enable/disable/create events across
-    all responders, newest first, with the responder's current alias joined in.
+    """Admin-only global audit feed: security-relevant events (responder
+    create/enable/disable/update/delete, auth login/logout, API-token
+    create/revoke, settings changes) newest first, with the responder's current
+    alias left-joined in (NULL for events with no responder context). `detail`
+    carries non-secret context only.
 
     Query params: `limit` (default AUDIT_FEED_LIMIT_DEFAULT, hard-capped at
     AUDIT_FEED_LIMIT_MAX) and optional `from`/`to` ISO timestamps (parsed with
@@ -2464,7 +2713,7 @@ def global_audit():
     lo = win_start.isoformat() if win_start else ""      # sorts before any ts
     hi = win_end.isoformat() if win_end else "~"         # sorts after any digit-led ts
     rows = db.execute(
-        "SELECT a.id, a.responder_id, a.event, a.timestamp, r.cert_alias "
+        "SELECT a.id, a.responder_id, a.event, a.timestamp, a.detail, r.cert_alias "
         "FROM audit_events a "
         "LEFT JOIN responders r ON r.id = a.responder_id "
         "WHERE a.timestamp >= ? AND a.timestamp <= ? "
@@ -2477,10 +2726,16 @@ def global_audit():
 @app.route("/api/responders/<int:rid>", methods=["DELETE"])
 def delete_responder(rid):
     db = get_db()
+    # Capture the alias before the delete; the responder row (and its own audit
+    # rows, via ON DELETE CASCADE) are gone afterwards, so the 'deleted' event is
+    # recorded with NULL responder_id to survive the cascade.
+    row = db.execute("SELECT cert_alias FROM responders WHERE id=?", (rid,)).fetchone()
     cur = db.execute("DELETE FROM responders WHERE id=?", (rid,))
-    db.commit()
     if cur.rowcount == 0:
         return jsonify({"message": "Not found"}), 404
+    detail = f"#{rid} {row['cert_alias']}" if row else f"#{rid}"
+    add_audit(db, None, "deleted", detail=detail)
+    db.commit()
     return ("", 204)
 
 
@@ -2744,6 +2999,9 @@ def _apply_settings(db, data):
         elif k == "default_cert_expiry_warn_days":
             parsed = _int_or_none(v)
             sv = str(max(0, parsed) if parsed is not None else DEFAULT_CERT_EXPIRY_WARN_DAYS)
+        elif k == "default_cert_id_hash":
+            # Fail closed to sha1 for anything unsupported (never store garbage).
+            sv = _normalize_cert_id_hash(v)
         elif k == "alert_failure_threshold":
             parsed = _int_or_none(v)
             sv = str(max(1, parsed) if parsed is not None else DEFAULT_ALERT_FAILURE_THRESHOLD)
@@ -2779,7 +3037,12 @@ def _apply_settings(db, data):
 def put_settings():
     data = request.get_json(silent=True) or {}
     db = get_db()
-    _apply_settings(db, data)
+    written = _apply_settings(db, data)
+    # Audit the change recording the KEY NAMES only — never a value. Some keys
+    # are secret-bearing (e.g. webhook_url may embed a token), so values are
+    # deliberately excluded.
+    if written:
+        add_audit(db, None, "settings_changed", detail=",".join(sorted(written)))
     db.commit()
     return get_settings()
 
@@ -3123,7 +3386,7 @@ init_db()
 # fail-closed policy: if no auth is configured and OCSPMON_ALLOW_OPEN_MODE is not
 # set, init_app raises and the process refuses to start — so the scheduler below
 # never runs on an unauthenticated, network-reachable deployment.
-auth.init_app(app, get_db=get_db, raw_db=raw_db, now_iso=now_iso)
+auth.init_app(app, get_db=get_db, raw_db=raw_db, now_iso=now_iso, add_audit=add_audit)
 
 
 # Registered AFTER auth.init_app so the auth gate's before_request runs first:

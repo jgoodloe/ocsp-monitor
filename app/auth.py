@@ -57,6 +57,7 @@ _pwd = CryptContext(schemes=["argon2"], deprecated="auto")
 _get_db = None
 _raw_db = None
 _now_iso = None
+_add_audit = None
 
 # Per-process ephemeral session key, used only when auth is on but no stable
 # OCSPMON_SESSION_SECRET was provided (sessions then don't survive a restart).
@@ -600,14 +601,32 @@ def metrics_access_allowed():
     return not auth_active()
 
 
-def init_app(app, *, get_db, raw_db, now_iso):
+def _audit(event, detail=None):
+    """Record a security audit event with no responder context (NULL
+    responder_id) via the injected ``add_audit`` helper, then commit.
+
+    `detail` is optional non-secret context (a subject or token id/name) and
+    MUST NEVER carry a password, token plaintext or hash. Best-effort: an audit
+    failure must never break authentication."""
+    if _add_audit is None:
+        return
+    try:
+        db = _get_db()
+        _add_audit(db, None, event, detail=detail)
+        db.commit()
+    except Exception:  # pragma: no cover - audit must never break auth
+        log.exception("failed to record audit event %r", event)
+
+
+def init_app(app, *, get_db, raw_db, now_iso, add_audit=None):
     """Install authentication on the Flask app. Called once at import time.
 
     Raises RuntimeError (fail closed) if no auth is configured and the operator
     has not explicitly opted into open mode.
     """
-    global _get_db, _raw_db, _now_iso
+    global _get_db, _raw_db, _now_iso, _add_audit
     _get_db, _raw_db, _now_iso = get_db, raw_db, now_iso
+    _add_audit = add_audit
 
     if not auth_active():
         if not allow_open_mode():
@@ -741,7 +760,13 @@ def _register_routes(app):
 
     @app.route("/api/auth/logout", methods=["POST"])
     def auth_logout():
+        # Capture the subject before clearing the session so the audit event can
+        # attribute the logout (provider:subject — never any secret).
+        u = current_user()
+        subject = f"{u['provider']}:{u['subject']}" if u is not None else None
         flask_session.clear()
+        if u is not None:
+            _audit("logout", detail=subject)
         return ("", 204)
 
     # ---- API token management (admin session only) ------------------------
@@ -798,6 +823,9 @@ def _register_routes(app):
         # plaintext secret is returned exactly once below and is never logged.
         row_id = int(token_id)
         log.info("created API token id=%d name=%r scope=%s", row_id, name, scope)
+        # Audit the creation by id + name + scope only; the plaintext secret
+        # (returned once below) and its hash are NEVER recorded.
+        _audit("token_created", detail=f"#{row_id} {name} scope={scope}")
         return jsonify({"id": row_id, "name": name, "scope": scope, "token": plaintext}), 201
 
     @app.route("/api/auth/tokens/<int:token_id>", methods=["DELETE"])
@@ -806,9 +834,14 @@ def _register_routes(app):
         if denied:
             return denied
         db = _get_db()
+        # Read the name before revoking so the audit can name the token (id +
+        # name only — never the token value or its hash).
+        row = db.execute("SELECT name FROM api_tokens WHERE id=?", (token_id,)).fetchone()
         if not revoke_api_token(db, token_id):
             return jsonify({"message": "No such active token."}), 404
         log.info("revoked API token id=%s", token_id)
+        detail = f"#{int(token_id)} {row['name']}" if row else f"#{int(token_id)}"
+        _audit("token_revoked", detail=detail)
         return ("", 204)
 
     # ---- local username/password ------------------------------------------
@@ -827,9 +860,12 @@ def _register_routes(app):
         if row is None or not row["is_active"] or not verify_password(password, row["password_hash"]):
             _record_failure(key)
             log.info("local login failed for %r", username)
+            # Record the attempted username only; the password is NEVER recorded.
+            _audit("login_failure", detail=f"local:{username}")
             return jsonify({"message": "Invalid username or password."}), 401
         _clear_failures(key)
         _login(db, row["id"])
+        _audit("login_success", detail=f"local:{username}")
         return jsonify({"id": row["id"], "subject": username, "provider": "local"})
 
     # ---- OIDC --------------------------------------------------------------
@@ -851,6 +887,7 @@ def _register_routes(app):
             token = client.authorize_access_token()  # validates state + nonce
         except Exception as exc:  # pragma: no cover - network/validation path
             log.warning("OIDC token exchange failed: %s", exc)
+            _audit("login_failure", detail="oidc")
             return jsonify({"message": "OIDC authentication failed."}), 401
         claims = token.get("userinfo") or {}
         if not claims:
@@ -860,6 +897,7 @@ def _register_routes(app):
                 claims = {}
         sub = claims.get("sub")
         if not sub:
+            _audit("login_failure", detail="oidc")
             return jsonify({"message": "OIDC response missing subject."}), 401
 
         groups = claims.get(oidc_group_claim()) or []
@@ -869,6 +907,8 @@ def _register_routes(app):
         allowed = oidc_allowed_groups()
         if allowed and not (set(groups) & set(allowed)):
             log.info("OIDC user sub=%s rejected: not in an allowed group", sub)
+            # Identify by the stable sub claim (never email); no secret recorded.
+            _audit("login_failure", detail=f"oidc:{sub}")
             return jsonify({"message": "Your account is not permitted to access this app."}), 403
 
         # Derive the role from the same group claim. Admin only when the user is
@@ -882,4 +922,6 @@ def _register_routes(app):
             db, str(sub), claims.get("email"), claims.get("name"), is_admin=is_admin
         )
         _login(db, uid)
+        # Identify by the stable sub claim (never email); no secret recorded.
+        _audit("login_success", detail=f"oidc:{sub}")
         return redirect((_url_prefix() or "") + "/")

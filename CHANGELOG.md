@@ -6,6 +6,8 @@ entries under **Unreleased** into a dated version section.
 
 ## Unreleased
 
+## v1.6.0 - 2026-12-13
+
 - **Non-root container runtime** (defense-in-depth; CIS Docker Benchmark 4.1).
   The image no longer runs the app as root: gunicorn (and the in-process
   scheduler) run as an unprivileged, fixed user `ocspmon` (`uid:gid

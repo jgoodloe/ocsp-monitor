@@ -105,6 +105,44 @@ jobs:
           tags: ocsp-monitor:ci
           cache-from: type=gha
           cache-to: type=gha,mode=max
+      - name: Boot test — self-migrates a root-owned /data volume, runs non-root
+        run: |
+          set -eu
+          # Reproduce the pre-1.6 production case: a volume with existing,
+          # root-owned data. The entrypoint must chown it and drop privileges,
+          # so the app comes up and runs as uid 10001 with no manual migration.
+          docker volume create ocsp_ci_data >/dev/null
+          docker run --rm -v ocsp_ci_data:/data busybox \
+            sh -c 'echo seed > /data/legacy.txt && chown -R 0:0 /data'
+          docker run -d --name ocsp_ci -p 8080:8080 \
+            -e OCSPMON_ALLOW_OPEN_MODE=true \
+            -v ocsp_ci_data:/data \
+            ocsp-monitor:ci
+          ok=0
+          for _ in $(seq 1 30); do
+            if curl -fsS http://localhost:8080/api/status >/dev/null 2>&1; then
+              ok=1; break
+            fi
+            sleep 2
+          done
+          echo "--- container logs ---"; docker logs ocsp_ci || true
+          uidline="$(docker exec ocsp_ci sh -c 'grep ^Uid: /proc/1/status')"
+          echo "PID1 $uidline"
+          if [ "$ok" != "1" ]; then
+            echo "FAIL: app did not become ready after migrating a root-owned volume"
+            docker rm -f ocsp_ci >/dev/null 2>&1 || true
+            docker volume rm ocsp_ci_data >/dev/null 2>&1 || true
+            exit 1
+          fi
+          if ! echo "$uidline" | grep -qw 10001; then
+            echo "FAIL: PID 1 is not running as the unprivileged uid 10001"
+            docker rm -f ocsp_ci >/dev/null 2>&1 || true
+            docker volume rm ocsp_ci_data >/dev/null 2>&1 || true
+            exit 1
+          fi
+          echo "PASS: self-migrated root-owned volume and running as uid 10001"
+          docker rm -f ocsp_ci >/dev/null 2>&1 || true
+          docker volume rm ocsp_ci_data >/dev/null 2>&1 || true
 
   # 4. Publish the non-release :edge image — ONLY on a real merge to main (or the
   #    weekly base-refresh), and ONLY once tests + security + build are all green.

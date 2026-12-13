@@ -184,6 +184,14 @@ fetches the app makes.
 - **Direct exposure.** `docker-compose.yml` binds to `127.0.0.1`. If you expose
   the container directly, set `TRUSTED_PROXY_HOPS=0` so clients can't spoof
   `X-Forwarded-*` headers.
+- **Non-root runtime.** The app process runs as an unprivileged user
+  (`uid:gid 10001:10001`), not root. The container still *starts* as root only
+  so its entrypoint can migrate the `/data` volume's ownership on first boot,
+  then drops privileges before exec-ing gunicorn. This is self-migrating: an
+  existing deployment created by an older root-running image keeps working with
+  no manual `chown`. If the data volume is owned by some *other* non-root user
+  and the entrypoint can't fix it, the container exits immediately with a clear
+  error (no crash-loop) telling you how to re-own the volume on the host.
 
 ## Notifications
 

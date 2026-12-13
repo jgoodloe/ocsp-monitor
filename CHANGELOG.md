@@ -6,6 +6,22 @@ entries under **Unreleased** into a dated version section.
 
 ## Unreleased
 
+- **Non-root container runtime** (defense-in-depth; CIS Docker Benchmark 4.1).
+  The image no longer runs the app as root: gunicorn (and the in-process
+  scheduler) run as an unprivileged, fixed user `ocspmon` (`uid:gid
+  10001:10001`). The container still *starts* as root so a new entrypoint
+  (`docker-entrypoint.sh`) can migrate the `/data` volume's ownership, then
+  drops privileges with `setpriv` before exec-ing gunicorn. The switch is
+  **self-migrating and non-breaking**: an existing deployment whose `/data`
+  volume was created root-owned by an older image is `chown`ed automatically on
+  the next start (only when needed), with no manual step and no crash-loop. If
+  the data volume is owned by some *other* non-root user and the running
+  container can't fix it, a writability preflight exits immediately with a
+  clear, actionable error (how to re-own the volume on the host) instead of
+  letting SQLite emit an opaque `readonly database` error and restart-loop.
+  A CI boot test proves the image self-migrates a pre-existing root-owned
+  volume and then runs as `uid 10001`.
+
 ## v1.5.1 - 2026-12-12
 
 - Security hardening batch (defense-in-depth; derived from an audit against the

@@ -9,6 +9,6 @@ cryptography==51.0.1
 # range excludes every affected version.
 authlib>=1.8.0,<2.0.0
 # argon2id password hashing for the local/break-glass admin fallback.
-passlib[argon2]>=1.7.4,<2.0.0
+passlib[argon2]>=1.9.6,<2.0.0
 # Signs the session cookie (Flask dependency; pinned to the current fixed line).
 itsdangerous>=2.2.0,<3.0.0

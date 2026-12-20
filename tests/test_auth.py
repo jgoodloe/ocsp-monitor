@@ -338,8 +338,12 @@ def test_viewer_cannot_write(tmp_path):
     assert c.delete("/api/responders/1", headers=hdr).status_code == 403
     # Settings write (PUT) -> 403.
     assert c.put("/api/settings", json={}, headers=hdr).status_code == 403
-    # On-demand check is a mutation -> admin only -> 403 for a viewer.
-    assert c.post("/api/responders/1/check", headers=hdr).status_code == 403
+    # On-demand check is a mutation -> admin only -> 403 for a viewer. The
+    # dashboard surfaces this message verbatim on a failed check, so pin that
+    # the body clearly states the read-only/viewer reason (not a bare status).
+    chk = c.post("/api/responders/1/check", headers=hdr)
+    assert chk.status_code == 403
+    assert "read-only" in chk.get_json()["message"].lower()
 
 
 def test_viewer_write_denied_before_route_logic(tmp_path):

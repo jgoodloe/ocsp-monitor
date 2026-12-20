@@ -76,6 +76,9 @@
   .check input { width: auto; }
   .modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 20px; }
   .errors { color: var(--bad); font-size: 12px; margin-top: 8px; white-space: pre-line; }
+  /* Hide admin-only controls for a signed-in read-only viewer. UI gating only;
+     the server enforces the admin role on every mutation regardless. */
+  body.role-viewer .admin-only { display: none !important; }
   .hist-row { display:flex; justify-content:space-between; gap:12px; padding:8px 0; border-bottom:1px solid var(--border); }
   .hist-row:last-child { border-bottom:0; }
   .small { font-size: 12px; }
@@ -131,11 +134,11 @@
     <!-- BEGIN audit-ui -->
     <button class="secondary" id="auditBtn" style="display:none" onclick="openAudit()">Audit</button>
     <!-- END audit-ui -->
-    <button class="secondary" onclick="openSettings()">Settings</button>
+    <button class="secondary admin-only" onclick="openSettings()">Settings</button>
     <!-- BEGIN token-ui -->
     <button class="secondary" id="tokensBtn" style="display:none" onclick="openTokens()">API tokens</button>
     <!-- END token-ui -->
-    <button onclick="openForm()">+ Add responder</button>
+    <button class="admin-only" onclick="openForm()">+ Add responder</button>
     <button class="secondary" id="signOutBtn" style="display:none" onclick="signOut()">Sign out</button>
   </div>
 </header>
@@ -210,7 +213,7 @@
     <div class="errors" id="formErrors"></div>
     <div class="modal-actions">
       <button class="secondary" onclick="closeForm()">Cancel</button>
-      <button onclick="saveForm()" id="saveBtn">Save</button>
+      <button class="admin-only" onclick="saveForm()" id="saveBtn">Save</button>
     </div>
   </div>
 </div>
@@ -316,7 +319,7 @@
     <!-- END notify-ui -->
     <div class="modal-actions">
       <button class="secondary" onclick="closeSettings()">Cancel</button>
-      <button onclick="saveSettings()">Save</button>
+      <button class="admin-only" onclick="saveSettings()">Save</button>
     </div>
   </div>
 </div>
@@ -572,12 +575,12 @@ async function load() {
         <td class="small">${fmt(r.last_run)}</td>
         <td class="small">${r.frequency_min}m</td>
         <td><div class="actions">
-          <button class="secondary tiny" onclick="checkNow(${r.id})">Check</button>
-          <button class="secondary tiny" onclick="toggleEnabled(${r.id}, ${r.enabled ? 'true' : 'false'})">${r.enabled ? 'Disable' : 'Enable'}</button>
+          <button class="secondary tiny admin-only" onclick="checkNow(${r.id})">Check</button>
+          <button class="secondary tiny admin-only" onclick="toggleEnabled(${r.id}, ${r.enabled ? 'true' : 'false'})">${r.enabled ? 'Disable' : 'Enable'}</button>
           <button class="secondary tiny" onclick="showHist(${r.id})">History</button>
-          <button class="secondary tiny" onclick="editRow(${r.id})">Edit</button>
-          <button class="secondary tiny" onclick="cloneRow(${r.id})">Clone</button>
-          <button class="danger tiny" onclick="delRow(${r.id})">Del</button>
+          <button class="secondary tiny admin-only" onclick="editRow(${r.id})">Edit</button>
+          <button class="secondary tiny admin-only" onclick="cloneRow(${r.id})">Clone</button>
+          <button class="danger tiny admin-only" onclick="delRow(${r.id})">Del</button>
         </div></td>`;
       rows.appendChild(tr);
     }
@@ -721,7 +724,16 @@ async function checkNow(id) {
   flash('Checking…');
   try {
     const res = await mutate(API('/responders/' + id + '/check'), 'POST');
-    flash(res.ok ? 'Check complete.' : (res.status === 429 ? 'Rate limited — slow down.' : 'Check failed.'));
+    if (res.ok) {
+      flash('Check complete.');
+    } else if (res.status === 429) {
+      flash('Rate limited — slow down.');
+    } else {
+      // Surface the server's reason (e.g. the viewer/admin-role 403) rather
+      // than a generic failure. Falls back to the status if there's no body.
+      const data = await res.json().catch(() => ({}));
+      flash(data.message || ('Check failed (HTTP ' + res.status + ').'));
+    }
     load();
   } catch (e) { flash('Check failed: ' + e.message); }
 }
@@ -957,7 +969,7 @@ function downtimeRow(d, showMonitor) {
     <span class="small">${fmt(d.start)}</span>
     <span class="small">${fmtDur(d.duration_s)}</span>
     <span><span class="badge ${d.status}">${d.status}</span> ${mon}${esc(d.reason || '')}${tag}
-      <div class="dt-comment">
+      <div class="dt-comment admin-only">
         <input type="text" id="cmt_${d.hist_id}" placeholder="Add a comment…" value="${esc(d.comment || '')}">
         <button class="secondary tiny" onclick="saveComment(${d.hist_id})">Save</button>
         ${exclBtn}
@@ -1055,19 +1067,31 @@ async function signOut() {
   const base = window.location.pathname.replace(/\/+$/, "");
   window.location.href = base + "/login";
 }
+// Role state for UI gating. Defaults keep every control visible (open mode, or
+// if the role probe fails) — the server is the real gate; this only tidies the
+// view for a read-only viewer.
+let AUTH_ACTIVE = false, IS_ADMIN = true;
+function applyRole() {
+  document.body.classList.toggle('role-viewer', AUTH_ACTIVE && !IS_ADMIN);
+}
 async function initAuth() {
   try {
     const cfg = await (await fetch(API('/auth/config'))).json();
-    if (!cfg.auth_required) return;  // open mode: nothing to show
+    AUTH_ACTIVE = !!cfg.auth_required;
+    if (!AUTH_ACTIVE) { applyRole(); return; }  // open mode: everyone can write
     const me = await fetch(API('/auth/me'));
     if (me.ok) {
       const u = await me.json();
+      IS_ADMIN = !!u.is_admin;
       const el = document.getElementById('authUser');
-      el.textContent = u.display_name || u.subject || '';
+      el.textContent = (u.display_name || u.subject || '') + (IS_ADMIN ? '' : ' (read-only)');
       el.style.display = '';
       document.getElementById('signOutBtn').style.display = '';
+    } else {
+      IS_ADMIN = false;  // authenticated gate active but /me denied -> treat as viewer
     }
   } catch (e) { /* non-fatal */ }
+  applyRole();
 }
 
 // Show the running backend version (from the public health endpoint) in the header.

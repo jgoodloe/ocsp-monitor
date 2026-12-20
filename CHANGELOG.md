@@ -6,6 +6,8 @@ entries under **Unreleased** into a dated version section.
 
 ## Unreleased
 
+## v1.6.1 - 2026-12-20
+
 - **Read-only viewer UX.** When authentication is active and a signed-in user
   has the viewer (non-admin) role, the dashboard now hides the admin-only
   controls it was still showing — the per-responder Check / Enable-Disable /

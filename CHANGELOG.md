@@ -6,6 +6,18 @@ entries under **Unreleased** into a dated version section.
 
 ## Unreleased
 
+- **Read-only viewer UX.** When authentication is active and a signed-in user
+  has the viewer (non-admin) role, the dashboard now hides the admin-only
+  controls it was still showing — the per-responder Check / Enable-Disable /
+  Edit / Clone / Delete buttons, "+ Add responder", Settings, and the downtime
+  comment/exclude controls (History and Reports stay visible) — and labels the
+  signed-in user "(read-only)". A failed on-demand check now surfaces the
+  server's actual message (e.g. the role `403` "your account is read-only
+  (viewer)…") instead of a generic "Check failed." No backend or authorization
+  change: the server already enforced admin-only on every mutation (a viewer's
+  check returned `403`); this just stops the UI from offering actions the user
+  can't perform and from hiding the reason when one is attempted.
+
 ## v1.6.0 - 2026-12-13
 
 - **Non-root container runtime** (defense-in-depth; CIS Docker Benchmark 4.1).

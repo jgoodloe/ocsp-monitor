@@ -176,6 +176,29 @@ def test_template_has_no_alias_in_inline_handlers():
     assert "delRow(${r.id})" in html
 
 
+def test_viewer_ui_gating_and_error_surfacing():
+    """A read-only viewer must not be shown admin-only controls, and a failed
+    on-demand check must surface the server's message (e.g. the role 403)
+    rather than a generic 'Check failed.' The server enforces the role too
+    (see tests/test_auth.py); this pins the cosmetic UI contract."""
+    html = open(TEMPLATE_PATH, encoding="utf-8").read()
+    # The CSS rule that hides admin-only controls for a viewer, and the body
+    # class that activates it, both exist.
+    assert "body.role-viewer .admin-only" in html
+    assert "classList.toggle('role-viewer'" in html
+    # The role is derived from auth state: active gate + non-admin => viewer.
+    assert "AUTH_ACTIVE && !IS_ADMIN" in html
+    # The mutating row actions carry the admin-only class; History (a read) does
+    # not, so viewers keep it.
+    assert 'admin-only" onclick="checkNow(${r.id})"' in html
+    assert 'admin-only" onclick="editRow(${r.id})"' in html
+    assert 'admin-only" onclick="delRow(${r.id})"' in html
+    assert 'tiny" onclick="showHist(${r.id})"' in html  # History stays ungated
+    # checkNow surfaces the server's JSON message instead of a hardcoded string.
+    assert "data.message || ('Check failed (HTTP '" in html
+    assert "'Check failed.'" not in html  # the old hardcoded generic is gone
+
+
 def test_token_ui_is_surgical_and_xss_safe():
     """The admin token-management UI (#59) is wrapped in the agreed markers, is
     gated on admin, and never threads the token name/secret through an inline

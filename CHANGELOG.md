@@ -6,6 +6,8 @@ entries under **Unreleased** into a dated version section.
 
 ## Unreleased
 
+## v1.6.2 - 2026-12-20
+
 - **Fix gunicorn control-server error under the non-root runtime** (regression
   from v1.6.0). The image left `HOME=/root` while the process drops to uid
   10001, so gunicorn 27's control server (and anything writing under `$HOME`)

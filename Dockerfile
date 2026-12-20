@@ -24,8 +24,17 @@ RUN apt-get update \
 # drops to this unprivileged user. The group must exist for setpriv
 # --init-groups, so create both explicitly.
 RUN groupadd --system --gid 10001 ocspmon \
-    && useradd --system --uid 10001 --gid 10001 --home-dir /app \
-         --shell /usr/sbin/nologin ocspmon
+    && useradd --system --uid 10001 --gid 10001 --home-dir /home/ocspmon \
+         --shell /usr/sbin/nologin ocspmon \
+    && mkdir -p /home/ocspmon && chown ocspmon:ocspmon /home/ocspmon
+
+# gunicorn 27's control server — and any library that writes under $HOME (caches,
+# dotfiles) — needs a HOME the unprivileged app user can write. Without this,
+# HOME stays /root (the base-image default), which uid 10001 cannot write after
+# the privilege drop, producing "[Errno 13] Permission denied: '/root/.gunicorn'"
+# on every boot. setpriv passes the environment through, so this HOME survives
+# the drop to the running gunicorn process.
+ENV HOME=/home/ocspmon
 
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt

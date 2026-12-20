@@ -140,7 +140,16 @@ jobs:
             docker volume rm ocsp_ci_data >/dev/null 2>&1 || true
             exit 1
           fi
-          echo "PASS: self-migrated root-owned volume and running as uid 10001"
+          # The non-root switch must not leave privilege errors in the boot log
+          # (e.g. gunicorn's control server writing under a root-owned $HOME ->
+          # "Permission denied: '/root/.gunicorn'"). Catch that class here.
+          if docker logs ocsp_ci 2>&1 | grep -iE 'permission denied|control server error|traceback \(most recent call last\)'; then
+            echo "FAIL: privilege/error lines in the startup log"
+            docker rm -f ocsp_ci >/dev/null 2>&1 || true
+            docker volume rm ocsp_ci_data >/dev/null 2>&1 || true
+            exit 1
+          fi
+          echo "PASS: self-migrated root-owned volume, running as uid 10001, clean startup log"
           docker rm -f ocsp_ci >/dev/null 2>&1 || true
           docker volume rm ocsp_ci_data >/dev/null 2>&1 || true
 

@@ -6,6 +6,15 @@ entries under **Unreleased** into a dated version section.
 
 ## Unreleased
 
+- **Fix gunicorn control-server error under the non-root runtime** (regression
+  from v1.6.0). The image left `HOME=/root` while the process drops to uid
+  10001, so gunicorn 27's control server (and anything writing under `$HOME`)
+  failed with `[Errno 13] Permission denied: '/root/.gunicorn'` on every boot —
+  logged as an `ERROR` though the app served fine. The app user now has a
+  writable home (`HOME=/home/ocspmon`, owned by 10001), which `setpriv` passes
+  through the privilege drop. The CI boot test now also fails on privilege/error
+  lines in the startup log, to catch this class of regression.
+
 ## v1.6.1 - 2026-12-20
 
 - **Read-only viewer UX.** When authentication is active and a signed-in user

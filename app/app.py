@@ -67,11 +67,22 @@ URL_PREFIX = os.environ.get("URL_PREFIX", "").rstrip("/")
 SCHEDULER_INTERVAL = int(os.environ.get("SCHEDULER_INTERVAL", "30"))
 # Per-request OCSP HTTP timeout (seconds).
 OCSP_TIMEOUT = int(os.environ.get("OCSP_TIMEOUT", "30"))
-# Number of history rows retained per responder.
-HISTORY_LIMIT = int(os.environ.get("HISTORY_LIMIT", "200"))
-# Number of per-check response-time samples retained per responder. Pruned on
-# write so the time series can't grow without bound. 0 = unlimited.
-SAMPLE_LIMIT = int(os.environ.get("OCSPMON_SAMPLE_LIMIT", str(HISTORY_LIMIT)))
+# Retention is primarily AGE-based (pruned on every write) so the 7/30-day
+# history views keep real data, with hard per-responder row ceilings as a
+# safety net against runaway growth (a responder that flaps or is polled very
+# frequently). Status-change history (which now carries the per-check detail)
+# is small -- one row only when the status changes -- so it is kept longer than
+# the latency samples (one row per check).
+HISTORY_RETENTION_DAYS = int(os.environ.get("OCSPMON_HISTORY_RETENTION_DAYS", "90"))
+# The UI latency chart tops out at a 30-day window, so samples older than that
+# are never plotted; keeping ~35 days covers every chart window with margin at
+# a fraction of the disk cost of 90 days. 0 = age pruning disabled.
+SAMPLE_RETENTION_DAYS = int(os.environ.get("OCSPMON_SAMPLE_RETENTION_DAYS", "35"))
+# Hard per-responder row ceilings (0 = unlimited). Age pruning above is primary;
+# these only bite for a responder flapping/polled fast enough to exceed them
+# inside the retention window, bounding worst-case disk use.
+HISTORY_LIMIT = int(os.environ.get("HISTORY_LIMIT", "10000"))
+SAMPLE_LIMIT = int(os.environ.get("OCSPMON_SAMPLE_LIMIT", "100000"))
 # Global audit feed (GET /api/audit): default page size and a hard upper bound,
 # so the admin feed can't be asked for an unbounded number of rows.
 AUDIT_FEED_LIMIT_DEFAULT = int(os.environ.get("OCSPMON_AUDIT_LIMIT", "200"))
@@ -342,6 +353,10 @@ CREATE TABLE IF NOT EXISTS history (
     -- Operator-toggled exclusion of this status-change event from uptime
     -- reports (persists across report open/close).
     excluded     INTEGER NOT NULL DEFAULT 0,
+    -- Per-check breakdown captured at this status change (JSON list of
+    -- {key,label,status,message}), so a past event can show which of the
+    -- selected checks passed/failed, not just the composed summary message.
+    checks       TEXT,
     FOREIGN KEY (responder_id) REFERENCES responders(id) ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS idx_history_responder
@@ -519,6 +534,10 @@ def init_db():
             db.execute("ALTER TABLE history ADD COLUMN comment TEXT")
         if "excluded" not in hist_cols:
             db.execute("ALTER TABLE history ADD COLUMN excluded INTEGER NOT NULL DEFAULT 0")
+        if "checks" not in hist_cols:
+            # Per-check detail for status-change rows (added v1.6.3). Existing
+            # rows stay NULL and simply render without an expandable breakdown.
+            db.execute("ALTER TABLE history ADD COLUMN checks TEXT")
         for k, v in DEFAULT_SETTINGS.items():
             db.execute(
                 "INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)",
@@ -552,9 +571,25 @@ def add_audit(db, responder_id, event, ts=None, detail=None):
     )
 
 
+def _retention_cutoff(days):
+    """ISO8601 UTC timestamp `days` in the past, or None when age pruning is
+    disabled (days <= 0). Stored timestamps are ISO8601 UTC (+00:00), so a
+    lexical `< cutoff` comparison on the indexed column is a correct age filter."""
+    if days <= 0:
+        return None
+    return (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+
+
 def _prune_samples(db, rid, limit):
-    """Cap stored response-time samples per responder, keeping the most recent
-    `limit` rows (by timestamp, id as tiebreaker). limit <= 0 means unlimited."""
+    """Prune a responder's response-time samples: first by age
+    (SAMPLE_RETENTION_DAYS), then down to the hard row ceiling `limit`
+    (<= 0 = unlimited), keeping the most recent rows (by ts, id as tiebreaker).
+    Runs on every write so the series stays self-bounding."""
+    cutoff = _retention_cutoff(SAMPLE_RETENTION_DAYS)
+    if cutoff:
+        db.execute(
+            "DELETE FROM samples WHERE responder_id=? AND ts < ?", (rid, cutoff)
+        )
     if limit <= 0:
         return
     db.execute(
@@ -565,6 +600,35 @@ def _prune_samples(db, rid, limit):
                   ORDER BY ts DESC, id DESC LIMIT ?
               )""",
         (rid, rid, limit),
+    )
+
+
+def _prune_history(db, rid):
+    """Prune a responder's status-change history: first by age
+    (HISTORY_RETENTION_DAYS), then down to the hard row ceiling HISTORY_LIMIT
+    (<= 0 = unlimited). A row carrying an operator comment or a manual exclusion
+    is never dropped -- uptime reports reference those. Runs on every insert."""
+    cutoff = _retention_cutoff(HISTORY_RETENTION_DAYS)
+    if cutoff:
+        db.execute(
+            """DELETE FROM history
+                WHERE responder_id=? AND timestamp < ?
+                  AND (comment IS NULL OR comment='')
+                  AND (excluded IS NULL OR excluded=0)""",
+            (rid, cutoff),
+        )
+    if HISTORY_LIMIT <= 0:
+        return
+    db.execute(
+        """DELETE FROM history
+            WHERE responder_id=?
+              AND (comment IS NULL OR comment='')
+              AND (excluded IS NULL OR excluded=0)
+              AND id NOT IN (
+                  SELECT id FROM history WHERE responder_id=?
+                  ORDER BY timestamp DESC LIMIT ?
+              )""",
+        (rid, rid, HISTORY_LIMIT),
     )
 
 
@@ -1790,25 +1854,16 @@ def _run_responder_check(db, row):
     )
 
     if prev_status != result.status:
+        # Capture the per-check breakdown with the event so the History view can
+        # later show exactly which checks passed/failed at this status change,
+        # not just the composed summary message.
         db.execute(
-            "INSERT INTO history (responder_id, status, message, timestamp) "
-            "VALUES (?, ?, ?, ?)",
-            (rid, result.status, result.message, now.isoformat()),
+            "INSERT INTO history (responder_id, status, message, timestamp, checks) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (rid, result.status, result.message, now.isoformat(),
+             json.dumps(result.checks)),
         )
-        # Trim history to HISTORY_LIMIT rows per responder, but never drop a row
-        # that carries an operator comment or a manual exclusion (both are
-        # referenced by reports).
-        db.execute(
-            """DELETE FROM history
-                WHERE responder_id=?
-                  AND (comment IS NULL OR comment='')
-                  AND (excluded IS NULL OR excluded=0)
-                  AND id NOT IN (
-                      SELECT id FROM history WHERE responder_id=?
-                      ORDER BY timestamp DESC LIMIT ?
-                  )""",
-            (rid, rid, HISTORY_LIMIT),
-        )
+        _prune_history(db, rid)
         log.info("[Worker] '%s' status changed %s -> %s", alias, prev_status, result.status)
 
     # Record the response-time sample for this check (every check, not just on a
@@ -2837,13 +2892,19 @@ def responder_history(rid):
         limit = int(request.args.get("limit", 50))
     except (TypeError, ValueError):
         limit = 50
-    limit = max(1, min(limit, HISTORY_LIMIT))
+    # Response-size cap, independent of the storage row ceiling (HISTORY_LIMIT).
+    limit = max(1, min(limit, 500))
     rows = db.execute(
-        "SELECT id, status, message, timestamp, comment, excluded FROM history "
+        "SELECT id, status, message, timestamp, comment, excluded, checks FROM history "
         "WHERE responder_id=? ORDER BY timestamp DESC LIMIT ?",
         (rid, limit),
     ).fetchall()
-    return jsonify([dict(r) for r in rows])
+    out = []
+    for r in rows:
+        d = dict(r)
+        d["checks"] = _load_checks(d.pop("checks", None))
+        out.append(d)
+    return jsonify(out)
 
 
 @app.route("/api/responders/<int:rid>/response-times", methods=["GET"])

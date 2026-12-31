@@ -6,6 +6,8 @@ entries under **Unreleased** into a dated version section.
 
 ## Unreleased
 
+## v1.6.3 - 2026-12-31
+
 - **History now shows which checks passed/failed.** Each status-change event is
   stored with its per-check breakdown, so a History row with detail is clickable
   and expands into the full list of selected checks — each as a

@@ -220,6 +220,23 @@ def test_token_ui_is_surgical_and_xss_safe():
     assert "esc(t.name)" in html
 
 
+def test_history_detail_expand_is_wired_and_xss_safe():
+    """A history row carrying per-check detail is clickable and expands into a
+    breakdown. The toggle passes only the DOM element (no user content threaded
+    through the inline handler), and every check field renders through esc()."""
+    html = open(TEMPLATE_PATH, encoding="utf-8").read()
+    assert "function renderCheckDetail(checks)" in html
+    assert "function toggleHistDetail(row)" in html
+    # Rows with detail are expandable; the handler receives `this`, never a
+    # server-provided string (same XSS contract as the responder table).
+    assert 'onclick="toggleHistDetail(this)"' in html
+    assert "renderCheckDetail(checks)" in html
+    # Per-check label/status/message all pass through esc(); the status drives a
+    # pill class only after esc().
+    assert "esc(c.status" in html and "esc(c.label" in html and "esc(c.message)" in html
+    assert 'class="pill ${st}"' in html
+
+
 def test_alias_round_trips_as_json_data(m):
     """A quote-laden alias is stored/returned verbatim as JSON (not HTML),
     so rendering safety stays a client concern and the data path isn't mangled."""

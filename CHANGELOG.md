@@ -6,6 +6,30 @@ entries under **Unreleased** into a dated version section.
 
 ## Unreleased
 
+- **History now shows which checks passed/failed.** Each status-change event is
+  stored with its per-check breakdown, so a History row with detail is clickable
+  and expands into the full list of selected checks — each as a
+  `PASS`/`FAIL`/`SKIP` pill with its message — instead of only the composed
+  summary line. Existing rows (recorded before this version) have no stored
+  breakdown and simply render without an expander. New column `history.checks`
+  (added by in-place migration); the history API returns a parsed `checks`
+  array per row.
+- **Age-based retention so the 7/30-day views keep real data.** Retention was a
+  fixed 200-row-per-responder cap on both status history and latency samples,
+  which — for a frequently-checked or flapping responder — could be only hours
+  of data and made the history charts look like they "lost" data after a while
+  (software updates were never the cause: the DB is persistent and migrations
+  are additive). Retention is now primarily by age, pruned on every write:
+  status history is kept **90 days** (`OCSPMON_HISTORY_RETENTION_DAYS`) and
+  latency samples **35 days** (`OCSPMON_SAMPLE_RETENTION_DAYS`) — the latency
+  chart's largest window is 30 days, so 35 days covers it with margin at a
+  fraction of the disk cost of keeping samples for 90. Hard per-responder row
+  ceilings remain as a safety net against runaway growth (`HISTORY_LIMIT`
+  default 10000, `OCSPMON_SAMPLE_LIMIT` default 100000; `0` = unlimited). Rows
+  carrying an operator comment or manual exclusion are still never pruned. At
+  the default 60-minute check frequency this is a few MB total; worst-case disk
+  use stays bounded by the ceilings.
+
 ## v1.6.2 - 2026-12-20
 
 - **Fix gunicorn control-server error under the non-root runtime** (regression

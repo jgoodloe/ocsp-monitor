@@ -6,6 +6,8 @@ entries under **Unreleased** into a dated version section.
 
 ## Unreleased
 
+## v1.6.4 - 2027-01-01
+
 - **Network diagnostics in history.** Each status-change event now records the
   network detail of the check: the responder host, the addresses DNS resolved
   to, and the IP actually used. On an *unreachable* event each resolved IP is

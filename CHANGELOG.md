@@ -6,6 +6,33 @@ entries under **Unreleased** into a dated version section.
 
 ## Unreleased
 
+- **Network diagnostics in history.** Each status-change event now records the
+  network detail of the check: the responder host, the addresses DNS resolved
+  to, and the IP actually used. On an *unreachable* event each resolved IP is
+  additionally TCP-probed so the History detail shows which addresses answer a
+  connection at all (host down vs. DNS pointing somewhere dead). This detail is
+  only shown in the authenticated History view; the client-facing status message
+  stays generic (the exact failure reason is an SSRF reconnaissance oracle for
+  arbitrary URLs).
+- **Reachability retries + a degraded "Warning" status.** A failed OCSP fetch is
+  now retried up to a configurable number of times (`OCSPMON_CHECK_RETRIES`,
+  default 2 → 3 attempts) with a linear backoff (`OCSPMON_RETRY_BACKOFF_MS`,
+  default 1000). A fetch that succeeds only after a retry is reported as a new
+  amber **Warning** (degraded) rather than a clean pass. When every attempt
+  fails the responder is unreachable and takes `OCSPMON_UNREACHABLE_SEVERITY`
+  (`error` default, or `warning`).
+- **Configurable Warning impact, per monitor.** `OCSPMON_WARNING_MODE`
+  (`up` default, or `down`) controls whether a Warning counts against uptime %
+  and fires a down-alert. `up` means the responder answered (degraded) so it
+  does not dent uptime or alert; `down` treats it like a failure. This, the
+  retry count, and the unreachable severity are global defaults each with an
+  optional **per-responder override** (matching the existing threshold /
+  frequency pattern), set from the responder form and Settings.
+- New responder columns `check_retries`, `unreachable_severity`, `warning_mode`
+  and history column `net` (all added by in-place migration). Uptime reports,
+  alerts, the Uptime Kuma push, and the `ocspmon_responder_up` metric all honour
+  the Warning/warning_mode semantics.
+
 ## v1.6.3 - 2026-12-31
 
 - **History now shows which checks passed/failed.** Each status-change event is

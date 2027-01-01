@@ -48,6 +48,7 @@
   .badge.Valid { background: rgba(34,197,94,.15); color: var(--good); }
   .badge.Revoked { background: rgba(239,68,68,.15); color: var(--bad); }
   .badge.Error { background: rgba(245,158,11,.15); color: var(--warn); }
+  .badge.Warning { background: rgba(234,179,8,.18); color: #eab308; border: 1px solid rgba(234,179,8,.4); }
   .badge.Unknown { background: rgba(100,116,139,.2); color: var(--muted); }
   .muted { color: var(--muted); }
   .msg { font-size: 12px; min-height: 16px; }
@@ -90,6 +91,9 @@
   .check-detail li { font-size:12px; color:var(--text); line-height:1.4; }
   .check-detail .pill { margin-right:6px; text-transform:uppercase; }
   .check-detail .cd-msg { color:var(--muted); }
+  .net-detail { margin:0 0 8px; padding:6px 8px; background:var(--bg); border-radius:6px; font-size:12px; }
+  .net-row { display:flex; flex-wrap:wrap; gap:6px; align-items:center; padding:2px 0; line-height:1.5; }
+  .net-k { display:inline-block; min-width:74px; color:var(--muted); font-weight:600; }
   .small { font-size: 12px; }
   .settings-row { display:flex; align-items:center; gap:10px; padding:8px 0; }
   .settings-row input { width:auto; }
@@ -219,6 +223,26 @@
       <option value="sha256">SHA-256</option>
     </select>
 
+    <label style="margin-top:14px">Reachability retries
+      <span class="muted">— extra attempts if the responder doesn't answer; a success only after a retry is flagged as a degraded Warning. Blank inherits the global default</span></label>
+    <input type="number" id="f_retries" min="0" placeholder="inherit global default">
+
+    <label style="margin-top:14px">When unreachable after all retries
+      <span class="muted">— status to record when every attempt fails; blank inherits the global default</span></label>
+    <select id="f_unreach">
+      <option value="">Use the global default</option>
+      <option value="error">Error</option>
+      <option value="warning">Warning</option>
+    </select>
+
+    <label style="margin-top:14px">Count a Warning as
+      <span class="muted">— whether a degraded/Warning affects this monitor's uptime % and down-alerts; blank inherits the global default</span></label>
+    <select id="f_warnmode">
+      <option value="">Use the global default</option>
+      <option value="up">Up (answered — no uptime hit, no alert)</option>
+      <option value="down">Down (counts against uptime / alerts)</option>
+    </select>
+
     <div class="errors" id="formErrors"></div>
     <div class="modal-actions">
       <button class="secondary" onclick="closeForm()">Cancel</button>
@@ -282,6 +306,24 @@
     <select id="s_certidhash">
       <option value="sha1">SHA-1 (default)</option>
       <option value="sha256">SHA-256</option>
+    </select>
+    <label style="margin-top:16px">Default reachability retries
+      <span class="muted">— extra attempts on a failed fetch (success only after a retry = degraded Warning)</span></label>
+    <input type="number" id="s_retries" min="0" placeholder="2">
+    <label style="margin-top:16px">Retry backoff (ms)
+      <span class="muted">— linear delay between attempts</span></label>
+    <input type="number" id="s_backoff" min="0" placeholder="1000">
+    <label style="margin-top:16px">Default unreachable severity
+      <span class="muted">— status when every attempt fails</span></label>
+    <select id="s_unreach">
+      <option value="error">Error</option>
+      <option value="warning">Warning</option>
+    </select>
+    <label style="margin-top:16px">Default "count a Warning as"
+      <span class="muted">— whether a Warning affects uptime % / down-alerts (applied to responders set to inherit)</span></label>
+    <select id="s_warnmode">
+      <option value="up">Up (answered — no uptime hit, no alert)</option>
+      <option value="down">Down (counts against uptime / alerts)</option>
     </select>
     <!-- BEGIN notify-ui -->
     <h2 style="margin-top:24px;font-size:1.05rem">Notifications</h2>
@@ -615,7 +657,7 @@ function testPills(checks) {
 function openForm() {
   editingId = null;
   document.getElementById('formTitle').textContent = 'Add responder';
-  ['f_alias','f_cert','f_issuer','f_uri','f_kuma','f_resptime','f_certexp','f_certidhash'].forEach(i => document.getElementById(i).value = '');
+  ['f_alias','f_cert','f_issuer','f_uri','f_kuma','f_resptime','f_certexp','f_certidhash','f_retries','f_unreach','f_warnmode'].forEach(i => document.getElementById(i).value = '');
   document.getElementById('f_kuma').placeholder = 'https://status.example.com/api/push/TOKEN';
   document.getElementById('f_freq').value = 60;
   document.getElementById('f_enabled').checked = true;
@@ -645,6 +687,9 @@ function populateForm(r) {
   document.getElementById('f_resptime').value = (r.response_time_ms == null ? '' : r.response_time_ms);
   document.getElementById('f_certexp').value = (r.cert_expiry_warn_days == null ? '' : r.cert_expiry_warn_days);
   document.getElementById('f_certidhash').value = r.cert_id_hash || '';
+  document.getElementById('f_retries').value = (r.check_retries == null ? '' : r.check_retries);
+  document.getElementById('f_unreach').value = r.unreachable_severity || '';
+  document.getElementById('f_warnmode').value = r.warning_mode || '';
   const inherit = (r.tests == null);
   document.getElementById('f_tests_inherit').checked = inherit;
   renderTestChecks('f_tests_box', 'f_t_', inherit ? globalDefaultTests : r.tests);
@@ -703,6 +748,11 @@ async function saveForm() {
       ? null : parseInt(document.getElementById('f_certexp').value),
     // '' => inherit the global default CertID hash; 'sha1'/'sha256' => this responder's own.
     cert_id_hash: document.getElementById('f_certidhash').value || null,
+    // '' => inherit the global default; otherwise this responder's own override.
+    check_retries: document.getElementById('f_retries').value === ''
+      ? null : parseInt(document.getElementById('f_retries').value),
+    unreachable_severity: document.getElementById('f_unreach').value || null,
+    warning_mode: document.getElementById('f_warnmode').value || null,
   };
   const btn = document.getElementById('saveBtn');
   btn.disabled = true;
@@ -771,23 +821,44 @@ async function showHist(id) {
   if (!data.length) { body.innerHTML = '<span class="muted">No status changes recorded yet.</span>'; return; }
   body.innerHTML = data.map(h => {
     const checks = Array.isArray(h.checks) ? h.checks : [];
-    const exp = checks.length > 0;
+    const exp = checks.length > 0 || !!h.net;
     const row =
       `<div class="hist-row${exp ? ' hist-exp' : ''}"${exp ? ' onclick="toggleHistDetail(this)" onkeydown="if(event.key===\'Enter\'||event.key===\' \'){event.preventDefault();toggleHistDetail(this);}" tabindex="0" role="button" aria-expanded="false"' : ''}>
          <span>${exp ? '<span class="hist-caret" aria-hidden="true">\u25B8</span>' : ''}<span class="badge ${esc(h.status)}">${esc(h.status)}</span> ${esc(h.message)}</span>
          <span class="muted">${fmt(h.timestamp)}</span>
        </div>`;
-    return exp ? row + `<div class="hist-detail" hidden>${renderCheckDetail(checks)}</div>` : row;
+    return exp ? row + `<div class="hist-detail" hidden>${renderNetDetail(h.net)}${renderCheckDetail(checks)}</div>` : row;
   }).join('');
 }
 // Render the per-check breakdown stored with a status-change event.
 function renderCheckDetail(checks) {
+  if (!checks || !checks.length) return '';
   return '<ul class="check-detail">' + checks.map(c => {
     const st = esc(c.status || '');
     const label = esc(c.label || c.key || '');
     const msg = c.message ? ` <span class="cd-msg">— ${esc(c.message)}</span>` : '';
     return `<li><span class="pill ${st}">${st}</span><strong>${label}</strong>${msg}</li>`;
   }).join('') + '</ul>';
+}
+// Render the DNS/IP + TCP-probe diagnostics captured with the event.
+function renderNetDetail(net) {
+  if (!net) return '';
+  const ips = (net.resolved_ips || []).map(esc).join(', ');
+  const attempts = net.attempts
+    ? ` · ${net.attempts} attempt${net.attempts > 1 ? 's' : ''}` : '';
+  let probes = '';
+  if (net.probes && net.probes.length) {
+    probes = '<div class="net-row"><span class="net-k">TCP probe</span> ' + net.probes.map(p =>
+      `<span class="pill ${p.reachable ? 'pass' : 'fail'}">${esc(p.ip)} ${p.reachable ? ('up' + (p.ms != null ? ' ' + p.ms + 'ms' : '')) : 'down'}</span>`
+    ).join(' ') + '</div>';
+  }
+  const hostport = esc(net.host || '') + (net.port ? ':' + esc(String(net.port)) : '');
+  return `<div class="net-detail">
+    <div class="net-row"><span class="net-k">Host</span> ${hostport}${attempts}</div>
+    <div class="net-row"><span class="net-k">DNS &rarr; IPs</span> ${ips || '—'}</div>
+    <div class="net-row"><span class="net-k">IP used</span> ${esc(net.ip_used || '—')}</div>
+    ${probes}
+  </div>`;
 }
 // Toggle the detail panel that follows an expandable history row.
 function toggleHistDetail(row) {
@@ -813,6 +884,12 @@ async function openSettings() {
   document.getElementById('s_certexp').value =
     (s.default_cert_expiry_warn_days == null ? '' : s.default_cert_expiry_warn_days);
   document.getElementById('s_certidhash').value = s.default_cert_id_hash || 'sha1';
+  document.getElementById('s_retries').value =
+    (s.default_check_retries == null ? '' : s.default_check_retries);
+  document.getElementById('s_backoff').value =
+    (s.default_retry_backoff_ms == null ? '' : s.default_retry_backoff_ms);
+  document.getElementById('s_unreach').value = s.default_unreachable_severity || 'error';
+  document.getElementById('s_warnmode').value = s.default_warning_mode || 'up';
   // === notify-ui start ===
   document.getElementById('s_alert_threshold').value = s.alert_failure_threshold || '';
   // The webhook URL is masked in GET responses; reveal the real value on demand
@@ -846,6 +923,10 @@ async function saveSettings() {
     default_response_time_ms: parseInt(document.getElementById('s_resptime').value) || 2000,
     default_cert_expiry_warn_days: parseInt(document.getElementById('s_certexp').value) || 0,
     default_cert_id_hash: document.getElementById('s_certidhash').value || 'sha1',
+    default_check_retries: parseInt(document.getElementById('s_retries').value) || 0,
+    default_retry_backoff_ms: parseInt(document.getElementById('s_backoff').value) || 0,
+    default_unreachable_severity: document.getElementById('s_unreach').value || 'error',
+    default_warning_mode: document.getElementById('s_warnmode').value || 'up',
     // === notify-ui start ===
     alert_failure_threshold: parseInt(document.getElementById('s_alert_threshold').value) || 3,
     webhook_url: document.getElementById('s_webhook_url').value.trim(),

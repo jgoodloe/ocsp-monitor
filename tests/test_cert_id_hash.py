@@ -112,7 +112,10 @@ def _run(monkeypatch, m, chain, cert_id_hash, tests, resp_serial=None):
         der = _good_response_der(chain, req.hash_algorithm, serial=resp_serial)
         return _FakeResp(der)
 
-    monkeypatch.setattr(m, "validate_outbound_url", lambda u: ("resp.test", "203.0.113.9"))
+    monkeypatch.setattr(m, "validate_outbound_url",
+                        lambda u, return_resolved=False: (
+                            ("resp.test", "203.0.113.9", ["203.0.113.9"], 80)
+                            if return_resolved else ("resp.test", "203.0.113.9")))
     monkeypatch.setattr(m, "_pinned_request", fake_pinned)
     res = m.run_ocsp_check(
         chain["cert_pem"], chain["issuer_pem"], "http://resp.test/ocsp",
@@ -133,7 +136,10 @@ def test_request_builder_defaults_to_sha1(monkeypatch, m, chain):
         der = _good_response_der(chain, captured["request"].hash_algorithm)
         return _FakeResp(der)
 
-    monkeypatch.setattr(m, "validate_outbound_url", lambda u: ("resp.test", "203.0.113.9"))
+    monkeypatch.setattr(m, "validate_outbound_url",
+                        lambda u, return_resolved=False: (
+                            ("resp.test", "203.0.113.9", ["203.0.113.9"], 80)
+                            if return_resolved else ("resp.test", "203.0.113.9")))
     monkeypatch.setattr(m, "_pinned_request", fake_pinned)
     m.run_ocsp_check(chain["cert_pem"], chain["issuer_pem"],
                      "http://resp.test/ocsp", m.FOUNDATIONAL_KEYS)

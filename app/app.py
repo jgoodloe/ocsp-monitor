@@ -263,6 +263,32 @@ def _normalize_cert_id_hash(value, default="sha1"):
 DEFAULT_CERT_ID_HASH = _normalize_cert_id_hash(
     os.environ.get("OCSPMON_CERT_ID_HASH", "sha1"))
 
+# --- Reachability retries + degraded/"Warning" severity (network diagnostics) -
+# On a failed OCSP fetch the request is retried up to DEFAULT_CHECK_RETRIES extra
+# times (attempts = retries + 1) with a linear backoff. A fetch that only
+# succeeds after a retry is reported as a degraded "Warning" rather than a clean
+# pass; a fetch that fails every attempt is "unreachable" and takes
+# DEFAULT_UNREACHABLE_SEVERITY (error|warning). DEFAULT_WARNING_MODE controls
+# whether a Warning counts against uptime / fires a down-alert ("up" = it
+# answered, so it does not; "down" = treated like a failure). Each seeds a
+# stored default (DB-over-env) with an optional per-responder override.
+DEFAULT_CHECK_RETRIES = _env_int("OCSPMON_CHECK_RETRIES", 2, minimum=0)
+DEFAULT_RETRY_BACKOFF_MS = _env_int("OCSPMON_RETRY_BACKOFF_MS", 1000, minimum=0)
+SEVERITY_CHOICES = ("error", "warning")
+WARNING_MODES = ("up", "down")
+
+
+def _normalize_choice(value, choices, default):
+    """Coerce a value to one of `choices`, failing closed to `default`."""
+    name = str(value or "").strip().lower()
+    return name if name in choices else default
+
+
+DEFAULT_UNREACHABLE_SEVERITY = _normalize_choice(
+    os.environ.get("OCSPMON_UNREACHABLE_SEVERITY", "error"), SEVERITY_CHOICES, "error")
+DEFAULT_WARNING_MODE = _normalize_choice(
+    os.environ.get("OCSPMON_WARNING_MODE", "up"), WARNING_MODES, "up")
+
 # Notification config defaults, seeded at import from the OCSPMON_* environment.
 # Like OCSPMON_CERT_EXPIRY_WARN_DAYS, each of these SEEDS a stored default in the
 # `settings` table on first init; thereafter the DB value is authoritative and
@@ -326,6 +352,13 @@ CREATE TABLE IF NOT EXISTS responders (
     -- Per-responder OCSP CertID hash ('sha1'/'sha256'); NULL inherits the
     -- global default (default_cert_id_hash), which seeds to sha1 per RFC 6960.
     cert_id_hash    TEXT,
+    -- Reachability retry / degraded-severity overrides; NULL inherits the
+    -- corresponding global default. check_retries: extra attempts after the
+    -- first; unreachable_severity: error|warning when all attempts fail;
+    -- warning_mode: up|down (whether a Warning counts against uptime/alerts).
+    check_retries   INTEGER,
+    unreachable_severity TEXT,
+    warning_mode    TEXT,
     last_checks     TEXT,
     last_run        TEXT,
     next_run        TEXT,
@@ -357,6 +390,11 @@ CREATE TABLE IF NOT EXISTS history (
     -- {key,label,status,message}), so a past event can show which of the
     -- selected checks passed/failed, not just the composed summary message.
     checks       TEXT,
+    -- Network diagnostics captured at this status change (JSON:
+    -- {host,port,resolved_ips[],ip_used,attempts,probes[]}) so a past event can
+    -- show the DNS/IP that was used and, on an unreachable event, which
+    -- addresses answered a TCP probe.
+    net          TEXT,
     FOREIGN KEY (responder_id) REFERENCES responders(id) ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS idx_history_responder
@@ -431,6 +469,15 @@ DEFAULT_SETTINGS = {
     # doesn't set its own. Seeded from OCSPMON_CERT_ID_HASH; SHA-1 by default
     # (RFC 6960 baseline) so existing responders are unaffected.
     "default_cert_id_hash": DEFAULT_CERT_ID_HASH,
+    # Global defaults for reachability retries + degraded/Warning handling, each
+    # overridable per responder. retries: extra attempts after the first;
+    # backoff: linear delay between attempts (ms); unreachable_severity: status
+    # when every attempt fails (error|warning); warning_mode: whether a Warning
+    # counts against uptime / alerts (up = no, down = yes).
+    "default_check_retries": str(DEFAULT_CHECK_RETRIES),
+    "default_retry_backoff_ms": str(DEFAULT_RETRY_BACKOFF_MS),
+    "default_unreachable_severity": DEFAULT_UNREACHABLE_SEVERITY,
+    "default_warning_mode": DEFAULT_WARNING_MODE,
     # --- Notification config (issue 58): non-secret targets + threshold, each
     # seeded from its OCSPMON_* env var and thereafter editable in the Settings
     # UI. Secrets (SMTP password/username) are deliberately NOT keys here. ---
@@ -488,6 +535,9 @@ def init_db():
                               ("response_time_ms", "INTEGER"),
                               ("cert_expiry_warn_days", "INTEGER"),
                               ("cert_id_hash", "TEXT"),
+                              ("check_retries", "INTEGER"),
+                              ("unreachable_severity", "TEXT"),
+                              ("warning_mode", "TEXT"),
                               ("alert_failures", "INTEGER NOT NULL DEFAULT 0"),
                               ("alert_active", "INTEGER NOT NULL DEFAULT 0")):
             if col not in existing_cols:
@@ -538,6 +588,9 @@ def init_db():
             # Per-check detail for status-change rows (added v1.6.3). Existing
             # rows stay NULL and simply render without an expandable breakdown.
             db.execute("ALTER TABLE history ADD COLUMN checks TEXT")
+        if "net" not in hist_cols:
+            # Network diagnostics for status-change rows (added v1.6.4).
+            db.execute("ALTER TABLE history ADD COLUMN net TEXT")
         for k, v in DEFAULT_SETTINGS.items():
             db.execute(
                 "INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)",
@@ -665,7 +718,7 @@ def _host_in_allowlist(hostname, ip):
     return False
 
 
-def validate_outbound_url(url):
+def validate_outbound_url(url, return_resolved=False):
     """Validate a URL we are about to fetch server-side.
 
     Enforces an http/https scheme and rejects addresses that should never be
@@ -674,7 +727,10 @@ def validate_outbound_url(url):
     / unique-local are blocked when OCSP_BLOCK_PRIVATE is set, unless the host
     is explicitly allowlisted. Returns (hostname, pinned_ip) — the caller must
     connect to pinned_ip so the host cannot re-resolve to a blocked address
-    after this check (DNS rebinding). Raises UnsafeURLError.
+    after this check (DNS rebinding). With return_resolved=True also returns the
+    full list of validated addresses and the port as
+    (hostname, pinned_ip, resolved_ips, port), for diagnostics. Raises
+    UnsafeURLError.
     """
     if not url or not url.strip():
         raise UnsafeURLError("empty URL")
@@ -720,6 +776,10 @@ def validate_outbound_url(url):
     # Pin to an address we just validated. The caller dials this IP directly so
     # a hostile resolver can't swap in a blocked address between now and the
     # request (DNS rebinding).
+    if return_resolved:
+        # Default port for diagnostics (TCP probe) when the URL omits one.
+        probe_port = port or (443 if parts.scheme.lower() == "https" else 80)
+        return hostname, validated[0], validated, probe_port
     return hostname, validated[0]
 
 
@@ -774,10 +834,40 @@ def _pinned_request(method, url, hostname, pinned_ip, **kwargs):
 # --------------------------------------------------------------------------- #
 # OCSP check core (uses `cryptography`, not the openssl CLI)
 # --------------------------------------------------------------------------- #
+def _tcp_probe(ips, port, timeout=3.0):
+    """Diagnostic: try a TCP connect to each resolved IP and report which answer.
+
+    Used only on the unreachable path to distinguish "the host is down" from
+    "DNS points at an address that does not answer". Returns a list of
+    {ip, reachable, ms} (ms is the connect time for a reachable address, else
+    None). The IPs were already vetted by validate_outbound_url, so this adds no
+    egress exposure. Best-effort and bounded by `timeout` per address; never
+    raises.
+    """
+    probes = []
+    for ip in ips:
+        t0 = time.monotonic()
+        reachable = False
+        try:
+            fam = socket.AF_INET6 if ":" in ip else socket.AF_INET
+            sock = socket.socket(fam, socket.SOCK_STREAM)
+            sock.settimeout(timeout)
+            try:
+                sock.connect((ip, port))
+                reachable = True
+            finally:
+                sock.close()
+        except OSError:
+            reachable = False
+        probes.append({"ip": ip, "reachable": reachable,
+                       "ms": int((time.monotonic() - t0) * 1000) if reachable else None})
+    return probes
+
+
 class OCSPResult:
     def __init__(self, status, message, response_ms=None,
-                 this_update=None, next_update=None, checks=None):
-        self.status = status            # Valid | Revoked | Unknown | Error
+                 this_update=None, next_update=None, checks=None, net=None):
+        self.status = status            # Valid | Warning | Revoked | Unknown | Error
         self.message = message
         self.response_ms = response_ms
         self.this_update = this_update
@@ -785,6 +875,9 @@ class OCSPResult:
         # Per-test outcomes: list of {key, label, status, message} where status
         # is one of pass | fail | skip.
         self.checks = checks or []
+        # Network diagnostics: {host, port, resolved_ips[], ip_used, attempts,
+        # probes[]} or None when the check never reached the fetch step.
+        self.net = net
 
 
 def _load_cert(pem_text, label):
@@ -1058,8 +1151,16 @@ def _evaluate_tests(enabled, ocsp_resp, this_update, next_update, issuer, cert,
     return checks, cert_status
 
 
-def _derive_status(checks, cert_status_raw):
-    """Overall responder status from the per-test check dicts."""
+def _derive_status(checks, cert_status_raw, degraded=False,
+                   unreachable_severity="error"):
+    """Overall responder status from the per-test check dicts.
+
+    `degraded` is True when the probe succeeded but only after a retry (a soft
+    degradation): with nothing failed this yields "Warning" instead of "Valid".
+    `unreachable_severity` downgrades a reachability-only failure to "Warning"
+    when set to "warning" (the whole request failed, so reachability is the only
+    failure and every dependent test was skipped).
+    """
     failed = [c for c in checks if c["status"] == "fail"]
     cert_check = next((c for c in checks if c["key"] == "cert_status"), None)
     cert_failed = cert_check is not None and cert_check["status"] == "fail"
@@ -1068,7 +1169,12 @@ def _derive_status(checks, cert_status_raw):
     if cert_failed and cert_status_raw == x509_ocsp.OCSPCertStatus.UNKNOWN:
         return "Unknown"
     if failed:
+        if (unreachable_severity == "warning"
+                and len(failed) == 1 and failed[0]["key"] == "reachable"):
+            return "Warning"
         return "Error"
+    if degraded:
+        return "Warning"
     return "Valid"
 
 
@@ -1091,7 +1197,8 @@ def _compose_message(checks, enabled):
 
 def run_ocsp_check(cert_pem, issuer_pem, ocsp_uri, enabled_tests=None,
                    timeout=OCSP_TIMEOUT, threshold_ms=0, cert_expiry_warn_days=0,
-                   cert_id_hash="sha1"):
+                   cert_id_hash="sha1", retries=0, backoff_ms=0,
+                   unreachable_severity="error"):
     """Build a real OCSP request, POST it, parse the response, and evaluate the
     selected verification tests.
 
@@ -1100,10 +1207,18 @@ def run_ocsp_check(cert_pem, issuer_pem, ocsp_uri, enabled_tests=None,
     dependency chain; when one fails the check cannot continue and the dependent
     tests are skipped. A failed foundational step only fails the overall status
     when that step is selected. `threshold_ms` is the response-time limit.
+
+    The fetch is retried up to `retries` extra times (attempts = retries + 1)
+    with a linear `backoff_ms` delay. A fetch that succeeds only after a retry is
+    reported as a degraded "Warning"; a fetch that fails every attempt is
+    unreachable and takes `unreachable_severity` (error|warning), with each
+    resolved IP TCP-probed for the diagnostic record.
     """
     enabled = [k for k in ALL_TEST_KEYS if k in (enabled_tests or [])]
     enabled_set = set(enabled)
     checks = []
+    net = None          # network diagnostics, populated once the URI validates
+    degraded = False    # fetch succeeded, but only after a retry
 
     def record(key, ok, message):
         """Record a foundational step's outcome, but only if it's selected."""
@@ -1121,11 +1236,17 @@ def run_ocsp_check(cert_pem, issuer_pem, ocsp_uri, enabled_tests=None,
                                "message": "Not evaluated (a prerequisite step did not pass)."})
         order = {k: i for i, k in enumerate(ALL_TEST_KEYS)}
         checks.sort(key=lambda c: order.get(c["key"], 999))
+        status = _derive_status(checks, cert_status_raw, degraded=degraded,
+                                unreachable_severity=unreachable_severity)
+        message = _compose_message(checks, enabled)
+        if status == "Warning" and degraded and not any(
+                c["status"] == "fail" for c in checks):
+            attempts = net["attempts"] if net else 1
+            message = f"Degraded: responder answered only after {attempts} attempts."
         return OCSPResult(
-            _derive_status(checks, cert_status_raw),
-            _compose_message(checks, enabled),
+            status, message,
             response_ms=response_ms, this_update=this_update,
-            next_update=next_update, checks=checks,
+            next_update=next_update, checks=checks, net=net,
         )
 
     start = time.monotonic()
@@ -1149,12 +1270,15 @@ def run_ocsp_check(cert_pem, issuer_pem, ocsp_uri, enabled_tests=None,
                "No OCSP URI provided and none found in the certificate's AIA extension.")
         return finish()
     try:
-        pin_host, pin_ip = validate_outbound_url(uri)
+        pin_host, pin_ip, resolved_ips, probe_port = validate_outbound_url(
+            uri, return_resolved=True)
     except UnsafeURLError as e:
         log.warning("[OCSP] blocked outbound URI %r: %s", uri, e)
         record("ocsp_uri", False,
                "OCSP URI is not permitted by the server's egress policy.")
         return finish()
+    net = {"host": pin_host, "port": probe_port, "resolved_ips": resolved_ips,
+           "ip_used": pin_ip, "attempts": 0, "probes": []}
     record("ocsp_uri", True, "OCSP URI resolved and permitted.")
 
     # 3. Build the request (attaching a nonce only when that test is selected).
@@ -1179,23 +1303,46 @@ def run_ocsp_check(cert_pem, issuer_pem, ocsp_uri, enabled_tests=None,
         return finish()
     record("request_build", True, "OCSP request built.")
 
-    # 4. POST to the responder. Redirects are disabled so a responder can't
-    #    bounce us to an internal address that bypassed validation.
-    try:
-        resp = _pinned_request(
-            "POST", uri, pin_host, pin_ip, data=der,
-            headers={"Content-Type": "application/ocsp-request",
-                     "Accept": "application/ocsp-response"},
-            timeout=timeout,
-            allow_redirects=False,
-        )
-    except requests.exceptions.RequestException as e:
-        # Generic client-facing message: the detailed exception (connection
-        # refused vs. timeout vs. DNS) is an SSRF reconnaissance oracle.
-        log.warning("[OCSP] responder request failed for %r: %s", uri, e)
-        record("reachable", False, "OCSP responder is unreachable.")
+    # 4. POST to the responder, retrying a transient failure up to `retries`
+    #    extra times with a linear backoff. Redirects are disabled so a responder
+    #    can't bounce us to an internal address that bypassed validation.
+    attempts_total = max(1, retries + 1)
+    resp = None
+    last_exc = None
+    for attempt in range(1, attempts_total + 1):
+        net["attempts"] = attempt
+        try:
+            resp = _pinned_request(
+                "POST", uri, pin_host, pin_ip, data=der,
+                headers={"Content-Type": "application/ocsp-request",
+                         "Accept": "application/ocsp-response"},
+                timeout=timeout,
+                allow_redirects=False,
+            )
+            break
+        except requests.exceptions.RequestException as e:
+            last_exc = e
+            if attempt < attempts_total and backoff_ms > 0:
+                time.sleep((backoff_ms / 1000.0) * attempt)
+    if resp is None:
+        # Every attempt failed. Probe each resolved IP so the event record can
+        # show whether the addresses answer a TCP connect at all (host down vs.
+        # DNS pointing somewhere dead) -- these IPs were already egress-vetted.
+        # The client-facing message stays generic (the exact exception -- refused
+        # vs. timeout vs. DNS -- is an SSRF reconnaissance oracle); the per-IP
+        # probe detail is only stored for the authenticated History view.
+        net["probes"] = _tcp_probe(resolved_ips, probe_port)
+        log.warning("[OCSP] responder request failed for %r after %d attempt(s): %s",
+                    uri, attempts_total, last_exc)
+        suffix = f" (after {attempts_total} attempts)" if attempts_total > 1 else ""
+        record("reachable", False, f"OCSP responder is unreachable{suffix}.")
         return finish()
-    record("reachable", True, "Responder reachable.")
+    degraded = net["attempts"] > 1
+    if degraded:
+        record("reachable", True,
+               f"Responder reachable after {net['attempts']} attempts (via {pin_ip}).")
+    else:
+        record("reachable", True, f"Responder reachable (via {pin_ip}).")
 
     elapsed_ms = int((time.monotonic() - start) * 1000)
 
@@ -1262,7 +1409,7 @@ def run_ocsp_check(cert_pem, issuer_pem, ocsp_uri, enabled_tests=None,
 # --------------------------------------------------------------------------- #
 # Uptime Kuma passive push
 # --------------------------------------------------------------------------- #
-def push_to_uptime_kuma(url, status, message, logging_enabled=True):
+def push_to_uptime_kuma(url, status, message, logging_enabled=True, warning_up=True):
     # Canonicalize at send time too, so even rows stored before normalization
     # (or hand-edited in the DB) push to the right endpoint without conflicting
     # status/msg/ping params.
@@ -1276,7 +1423,9 @@ def push_to_uptime_kuma(url, status, message, logging_enabled=True):
     except UnsafeURLError as e:
         log.warning("[UptimeKuma] push URL blocked by egress policy: %s", e)
         return
-    kuma_status = "up" if status == "Valid" else "down"
+    # A Warning is "up" unless this responder's warning_mode downgrades it.
+    up = status == "Valid" or (status == "Warning" and warning_up)
+    kuma_status = "up" if up else "down"
     try:
         if logging_enabled:
             log.info("[UptimeKuma] push status=%s msg=%s", kuma_status, message)
@@ -1764,6 +1913,59 @@ def resolve_cert_id_hash(db, row):
         get_setting(db, "default_cert_id_hash", DEFAULT_CERT_ID_HASH))
 
 
+def _row_get(row, key):
+    """Column value or None if the column isn't present on this row."""
+    return row[key] if key in row.keys() else None
+
+
+def resolve_check_retries(db, row):
+    """Extra fetch attempts for this responder: its own if set, else the global
+    default. Clamped to >= 0."""
+    own = _row_get(row, "check_retries")
+    if own is not None:
+        try:
+            return max(0, int(own))
+        except (TypeError, ValueError):
+            pass
+    try:
+        return max(0, int(get_setting(db, "default_check_retries",
+                                      str(DEFAULT_CHECK_RETRIES))))
+    except (TypeError, ValueError):
+        return DEFAULT_CHECK_RETRIES
+
+
+def resolve_retry_backoff_ms(db):
+    """Linear backoff (ms) between fetch attempts. Global only."""
+    try:
+        return max(0, int(get_setting(db, "default_retry_backoff_ms",
+                                      str(DEFAULT_RETRY_BACKOFF_MS))))
+    except (TypeError, ValueError):
+        return DEFAULT_RETRY_BACKOFF_MS
+
+
+def resolve_unreachable_severity(db, row):
+    """Status when every fetch attempt fails: this responder's override, else the
+    global default. One of 'error' | 'warning'."""
+    own = _row_get(row, "unreachable_severity")
+    if own:
+        return _normalize_choice(own, SEVERITY_CHOICES, DEFAULT_UNREACHABLE_SEVERITY)
+    return _normalize_choice(
+        get_setting(db, "default_unreachable_severity", DEFAULT_UNREACHABLE_SEVERITY),
+        SEVERITY_CHOICES, DEFAULT_UNREACHABLE_SEVERITY)
+
+
+def resolve_warning_mode(db, row):
+    """Whether a Warning counts against uptime / fires a down-alert for this
+    responder: its override, else the global default. One of 'up' | 'down'
+    ('up' = Warning is treated as answered/up)."""
+    own = _row_get(row, "warning_mode")
+    if own:
+        return _normalize_choice(own, WARNING_MODES, DEFAULT_WARNING_MODE)
+    return _normalize_choice(
+        get_setting(db, "default_warning_mode", DEFAULT_WARNING_MODE),
+        WARNING_MODES, DEFAULT_WARNING_MODE)
+
+
 def check_responder(db, row):
     """Run one responder's check, serialized per responder id.
 
@@ -1799,16 +2001,22 @@ def _run_responder_check(db, row):
     threshold_ms = resolve_threshold_ms(db, row)
     cert_expiry_warn_days = resolve_cert_expiry_warn_days(db, row)
     cert_id_hash = resolve_cert_id_hash(db, row)
+    retries = resolve_check_retries(db, row)
+    backoff_ms = resolve_retry_backoff_ms(db)
+    unreachable_severity = resolve_unreachable_severity(db, row)
+    warning_mode = resolve_warning_mode(db, row)
     if debug:
         log.info("[Worker] checking '%s' (id=%s) uri=%s tests=%s threshold=%sms "
-                 "expiry_lead=%sd certid=%s",
+                 "expiry_lead=%sd certid=%s retries=%s severity=%s warn=%s",
                  alias, rid, row["ocsp_uri"], ",".join(enabled_tests) or "none",
-                 threshold_ms, cert_expiry_warn_days, cert_id_hash)
+                 threshold_ms, cert_expiry_warn_days, cert_id_hash,
+                 retries, unreachable_severity, warning_mode)
 
     result = run_ocsp_check(
         row["cert_pem"], row["issuer_pem"], row["ocsp_uri"], enabled_tests,
         threshold_ms=threshold_ms, cert_expiry_warn_days=cert_expiry_warn_days,
-        cert_id_hash=cert_id_hash,
+        cert_id_hash=cert_id_hash, retries=retries, backoff_ms=backoff_ms,
+        unreachable_severity=unreachable_severity,
     )
 
     now = datetime.now(timezone.utc)
@@ -1821,7 +2029,12 @@ def _run_responder_check(db, row):
     keys = row.keys()
     prev_failures = (row["alert_failures"] or 0) if "alert_failures" in keys else 0
     prev_alert_active = bool(row["alert_active"]) if "alert_active" in keys else False
-    is_failing = result.status != "Valid"
+    # A Warning counts as "failing" (for uptime/alerts) only when this responder's
+    # warning_mode is 'down'; with 'up' it answered and is treated as healthy.
+    if result.status == "Warning":
+        is_failing = warning_mode == "down"
+    else:
+        is_failing = result.status != "Valid"
     if _in_maintenance(db, rid, now):
         # Issue #67: this check falls inside an active maintenance window for the
         # responder (or a global window). Suppress any outbound notification AND
@@ -1858,10 +2071,12 @@ def _run_responder_check(db, row):
         # later show exactly which checks passed/failed at this status change,
         # not just the composed summary message.
         db.execute(
-            "INSERT INTO history (responder_id, status, message, timestamp, checks) "
-            "VALUES (?, ?, ?, ?, ?)",
+            "INSERT INTO history "
+            "(responder_id, status, message, timestamp, checks, net) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
             (rid, result.status, result.message, now.isoformat(),
-             json.dumps(result.checks)),
+             json.dumps(result.checks),
+             json.dumps(result.net) if result.net else None),
         )
         _prune_history(db, rid)
         log.info("[Worker] '%s' status changed %s -> %s", alias, prev_status, result.status)
@@ -1875,7 +2090,8 @@ def _run_responder_check(db, row):
     if not log_only_failures or result.status != "Valid":
         log.info("[Worker] '%s' -> %s (%s ms)", alias, result.status, result.response_ms)
 
-    push_to_uptime_kuma(row["uptime_kuma_url"], result.status, result.message, kuma_logging)
+    push_to_uptime_kuma(row["uptime_kuma_url"], result.status, result.message,
+                        kuma_logging, warning_up=(warning_mode == "up"))
 
     # Fire pluggable notification channels only on a flap-suppressed transition
     # (sustained down / recovery), never on every check. No-op when unconfigured.
@@ -2096,11 +2312,15 @@ def _status_segments(db, rid, win_start, win_end):
     return segs
 
 
-def _is_up(status, down_mode):
+def _is_up(status, down_mode, warning_up=True):
     if status is None:
         return None
     if status == "Valid":
         return True
+    if status == "Warning":
+        # A Warning is "up" (answered, just degraded) unless this responder's
+        # warning_mode downgrades it to count as downtime.
+        return warning_up
     if down_mode == "error_only":
         return status != "Error"   # Revoked / Unknown count as "up" (answered)
     return False                   # not_valid: anything other than Valid is down
@@ -2109,12 +2329,15 @@ def _is_up(status, down_mode):
 def compute_uptime(db, rid, win_start, win_end, down_mode="not_valid",
                    exclude_maintenance=True, disabled_mode="exclude"):
     """Time-weighted uptime over [win_start, win_end] for one responder."""
+    # Whether a Warning segment counts as up is this responder's own policy.
+    rrow = db.execute("SELECT * FROM responders WHERE id=?", (rid,)).fetchone()
+    warning_up = (resolve_warning_mode(db, rrow) == "up") if rrow else True
     up, down, nodata, downtimes, manual = [], [], [], [], []
     for s, e, row in _status_segments(db, rid, win_start, win_end):
         if row is None:
             nodata.append((s, e))
             continue
-        if _is_up(row["status"], down_mode):
+        if _is_up(row["status"], down_mode, warning_up):
             up.append((s, e))
         else:
             down.append((s, e))
@@ -2358,6 +2581,17 @@ def _load_checks(value):
         return []
 
 
+def _load_json_obj(value):
+    """Decode a stored JSON object into a dict (None on error/None/non-object)."""
+    if not value:
+        return None
+    try:
+        data = json.loads(value)
+        return data if isinstance(data, dict) else None
+    except (ValueError, TypeError):
+        return None
+
+
 def responder_to_dict(row, include_pem=True):
     d = {
         "id": row["id"],
@@ -2383,6 +2617,10 @@ def responder_to_dict(row, include_pem=True):
         # None/empty means "inherit the global default CertID hash".
         "cert_id_hash": ((row["cert_id_hash"] or None)
                          if "cert_id_hash" in row.keys() else None),
+        # None means "inherit the global default" for each of these.
+        "check_retries": _row_get(row, "check_retries"),
+        "unreachable_severity": (_row_get(row, "unreachable_severity") or None),
+        "warning_mode": (_row_get(row, "warning_mode") or None),
         "last_checks": _load_checks(row["last_checks"] if "last_checks" in row.keys() else None),
         "last_run": row["last_run"],
         "next_run": row["next_run"],
@@ -2489,9 +2727,16 @@ def render_metrics(rows, now, uptime_ratios=None, uptime_window_hours=None):
                 f'alias="{_metric_label_escape(row["cert_alias"])}"')
 
     block("ocspmon_responder_up", "gauge",
-          "Responder health: 1 when the last check status is Valid, else 0.")
+          "Responder health: 1 when the last check status is Valid (or a "
+          "Warning the responder doesn't treat as down), else 0.")
     for r in rows:
-        up = 1 if r["status"] == "Valid" else 0
+        wm = r["warning_mode"] if "warning_mode" in r.keys() else None
+        if r["status"] == "Valid":
+            up = 1
+        elif r["status"] == "Warning":
+            up = 0 if wm == "down" else 1
+        else:
+            up = 0
         lines.append(f"ocspmon_responder_up{{{labels(r)}}} {up}")
 
     block("ocspmon_responder_enabled", "gauge",
@@ -2631,12 +2876,35 @@ def _cert_id_hash_or_none(value):
     return name if name in CERT_ID_HASHES else None
 
 
+def _choice_or_none(value, choices):
+    """Parse an optional per-responder enum override: blank/None/unknown -> None
+    (inherit the global default); otherwise the lowercased value."""
+    if value is None or str(value).strip() == "":
+        return None
+    name = str(value).strip().lower()
+    return name if name in choices else None
+
+
 def _validate_payload(data, partial=False):
     errors = []
     if "cert_id_hash" in data:
         v = data["cert_id_hash"]
         if v is not None and str(v).strip() != "" and _cert_id_hash_or_none(v) is None:
             errors.append("cert_id_hash must be one of: sha1, sha256.")
+    if "unreachable_severity" in data:
+        v = data["unreachable_severity"]
+        if v is not None and str(v).strip() != "" \
+                and _choice_or_none(v, SEVERITY_CHOICES) is None:
+            errors.append("unreachable_severity must be one of: error, warning.")
+    if "warning_mode" in data:
+        v = data["warning_mode"]
+        if v is not None and str(v).strip() != "" \
+                and _choice_or_none(v, WARNING_MODES) is None:
+            errors.append("warning_mode must be one of: up, down.")
+    if "check_retries" in data and data["check_retries"] not in (None, ""):
+        rv = _int_or_none(data["check_retries"])
+        if rv is None or rv < 0:
+            errors.append("check_retries must be a non-negative integer.")
     if not partial or "cert_alias" in data:
         if not (data.get("cert_alias") or "").strip():
             errors.append("cert_alias is required.")
@@ -2667,9 +2935,10 @@ def create_responder():
         """INSERT INTO responders
            (cert_alias, cert_pem, issuer_pem, ocsp_uri, frequency_min,
             enabled, uptime_kuma_url, tests, response_time_ms,
-            cert_expiry_warn_days, cert_id_hash, next_run, status,
+            cert_expiry_warn_days, cert_id_hash, check_retries,
+            unreachable_severity, warning_mode, next_run, status,
             last_message, created_at, updated_at)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (
             data["cert_alias"].strip(),
             data["cert_pem"].strip(),
@@ -2682,6 +2951,9 @@ def create_responder():
             _int_or_none(data.get("response_time_ms")),
             _int_or_none(data.get("cert_expiry_warn_days")),
             _cert_id_hash_or_none(data.get("cert_id_hash")),
+            _int_or_none(data.get("check_retries")),
+            _choice_or_none(data.get("unreachable_severity"), SEVERITY_CHOICES),
+            _choice_or_none(data.get("warning_mode"), WARNING_MODES),
             now,  # schedule an immediate first run
             "Unknown",
             "Configuration created.",
@@ -2732,6 +3004,14 @@ def update_responder(rid):
         "cert_id_hash": (
             _cert_id_hash_or_none(data["cert_id_hash"])
             if "cert_id_hash" in data else row["cert_id_hash"]),
+        "check_retries": (_int_or_none(data["check_retries"])
+                          if "check_retries" in data else _row_get(row, "check_retries")),
+        "unreachable_severity": (
+            _choice_or_none(data["unreachable_severity"], SEVERITY_CHOICES)
+            if "unreachable_severity" in data else _row_get(row, "unreachable_severity")),
+        "warning_mode": (
+            _choice_or_none(data["warning_mode"], WARNING_MODES)
+            if "warning_mode" in data else _row_get(row, "warning_mode")),
     }
     # Re-check immediately if cert material changed.
     next_run = row["next_run"]
@@ -2742,6 +3022,7 @@ def update_responder(rid):
         """UPDATE responders SET cert_alias=?, cert_pem=?, issuer_pem=?, ocsp_uri=?,
                frequency_min=?, enabled=?, uptime_kuma_url=?, tests=?,
                response_time_ms=?, cert_expiry_warn_days=?, cert_id_hash=?,
+               check_retries=?, unreachable_severity=?, warning_mode=?,
                next_run=?, updated_at=?
            WHERE id=?""",
         (
@@ -2749,7 +3030,8 @@ def update_responder(rid):
             fields["ocsp_uri"], fields["frequency_min"], fields["enabled"],
             fields["uptime_kuma_url"], fields["tests"], fields["response_time_ms"],
             fields["cert_expiry_warn_days"], fields["cert_id_hash"],
-            next_run, now_iso(), rid,
+            fields["check_retries"], fields["unreachable_severity"],
+            fields["warning_mode"], next_run, now_iso(), rid,
         ),
     )
     # Audit an enable/disable that happened via the edit form, plus the edit
@@ -2895,14 +3177,15 @@ def responder_history(rid):
     # Response-size cap, independent of the storage row ceiling (HISTORY_LIMIT).
     limit = max(1, min(limit, 500))
     rows = db.execute(
-        "SELECT id, status, message, timestamp, comment, excluded, checks FROM history "
-        "WHERE responder_id=? ORDER BY timestamp DESC LIMIT ?",
+        "SELECT id, status, message, timestamp, comment, excluded, checks, net "
+        "FROM history WHERE responder_id=? ORDER BY timestamp DESC LIMIT ?",
         (rid, limit),
     ).fetchall()
     out = []
     for r in rows:
         d = dict(r)
         d["checks"] = _load_checks(d.pop("checks", None))
+        d["net"] = _load_json_obj(d.pop("net", None))
         out.append(d)
     return jsonify(out)
 
@@ -3142,6 +3425,16 @@ def _apply_settings(db, data):
         elif k == "default_cert_id_hash":
             # Fail closed to sha1 for anything unsupported (never store garbage).
             sv = _normalize_cert_id_hash(v)
+        elif k == "default_check_retries":
+            parsed = _int_or_none(v)
+            sv = str(max(0, parsed) if parsed is not None else DEFAULT_CHECK_RETRIES)
+        elif k == "default_retry_backoff_ms":
+            parsed = _int_or_none(v)
+            sv = str(max(0, parsed) if parsed is not None else DEFAULT_RETRY_BACKOFF_MS)
+        elif k == "default_unreachable_severity":
+            sv = _normalize_choice(v, SEVERITY_CHOICES, DEFAULT_UNREACHABLE_SEVERITY)
+        elif k == "default_warning_mode":
+            sv = _normalize_choice(v, WARNING_MODES, DEFAULT_WARNING_MODE)
         elif k == "alert_failure_threshold":
             parsed = _int_or_none(v)
             sv = str(max(1, parsed) if parsed is not None else DEFAULT_ALERT_FAILURE_THRESHOLD)

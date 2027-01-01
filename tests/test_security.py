@@ -237,6 +237,26 @@ def test_history_detail_expand_is_wired_and_xss_safe():
     assert 'class="pill ${st}"' in html
 
 
+def test_network_diagnostics_render_is_xss_safe_and_wired():
+    """The history network-diagnostics panel and the new retry/severity form
+    fields are present, and every net field renders through esc()."""
+    html = open(TEMPLATE_PATH, encoding="utf-8").read()
+    assert "function renderNetDetail(net)" in html
+    assert "renderNetDetail(h.net)" in html
+    # Host / resolved IPs / ip_used / probe IPs all pass through esc().
+    assert "esc(net.host" in html and "esc(net.ip_used" in html
+    assert "net.resolved_ips || []).map(esc)" in html
+    assert "esc(p.ip)" in html
+    # A Warning status has its own badge style.
+    assert ".badge.Warning" in html
+    # Per-responder retry / severity / warning-mode controls exist.
+    for fid in ('id="f_retries"', 'id="f_unreach"', 'id="f_warnmode"'):
+        assert fid in html
+    # And the global defaults in Settings.
+    for sid in ('id="s_retries"', 'id="s_unreach"', 'id="s_warnmode"'):
+        assert sid in html
+
+
 def test_alias_round_trips_as_json_data(m):
     """A quote-laden alias is stored/returned verbatim as JSON (not HTML),
     so rendering safety stays a client concern and the data path isn't mangled."""
